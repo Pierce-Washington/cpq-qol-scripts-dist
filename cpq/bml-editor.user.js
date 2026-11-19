@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BML Editor Copy/Paste
 // @namespace    http://tampermonkey.net
-// @version      1.1
+// @version      1.2
 // @description  Improvements for BML Editor Pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/*/bml/bml-edit?*
@@ -12,6 +12,8 @@
 // @match        https://*.bigmachines.com/*/configuration/pipeline_viewer_config.jsp*
 // @match        https://*.oraclegovcloud2.com/*/spring/bmllibrary*
 // @match        https://*.bigmachines.com/*/spring/bmllibrary*
+// @match        https://*.oraclegovcloud2.com/cpq/admin/*
+// @match        https://*.bigmachines.com/cpq/admin/*
 // @updateURL    https://github.com/Pierce-Washington/cpq-qol-scripts-dist/raw/main/cpq/bml-editor.user.js
 // @downloadURL  https://github.com/Pierce-Washington/cpq-qol-scripts-dist/raw/main/cpq/bml-editor.user.js
 // @grant        unsafeWindow
@@ -1235,8 +1237,47 @@
         4: 'Pricing'
     };
 
+    // Legacy pages identify process/document/action only by numeric id (URL
+    // params and hidden inputs). general.user.js and admin-quick-links.user.js
+    // harvest id → variable-name pairs from admin list pages into shared
+    // localStorage; resolve through that map to mirror the modern layout.
+    function getLegacyCommerceVar(kind, id) {
+        if (!id) return '';
+        try {
+            const stored = JSON.parse(localStorage.getItem('tmCommerceVars') || '{}');
+            return stored?.[`${kind}:${id}`]?.v || '';
+        } catch {
+            return '';
+        }
+    }
+
+    function getLegacyPageId(name) {
+        return new URLSearchParams(unsafeWindow.location.search).get(name)
+            || doc.querySelector(`input[name="${name}"]`)?.value
+            || '';
+    }
+
     function getVsFileGroup() {
         const params = new URLSearchParams(unsafeWindow.location.search);
+        // Legacy JSP editors: resolve the page's numeric ids to variable names
+        // where the harvest map knows them; bucket under _legacy otherwise.
+        if (isLegacyBmlRoute()) {
+            const path = currentRoute();
+            if (path.includes('/commerce/')) {
+                const processVar = getLegacyCommerceVar('p', getLegacyPageId('process_id'))
+                    || legacyPendingContext?.processVar;
+                const documentVar = getLegacyCommerceVar('d', getLegacyPageId('document_id'))
+                    || legacyPendingContext?.documentVar;
+                if (processVar) {
+                    return ['commerce', processVar, documentVar && `Document/${documentVar}`]
+                        .filter(Boolean).join('/');
+                }
+                console.warn('[tm-vscode] process_id not in tmCommerceVars yet — open the commerce process admin pages once to harvest variable names; filing under commerce/_legacy.');
+                return 'commerce/_legacy';
+            }
+            if (path.includes('/configuration/')) return 'config/_legacy';
+            return 'utils';
+        }
         const type = params.get('type');
         const functionType = params.get('functionType') || '';
         if (type === 'commerce') {
@@ -1264,7 +1305,56 @@
 
     // The script's variable name; becomes the file name (<varName>.bml).
     // Config rule action scripts get the BigTools-style suffix.
+    // Context stashed by general.user.js at "View Function" click time (the
+    // APEX button navigates via dynamic actions, so no URL could carry it).
+    // Consumed once on legacy editor load; also taught to tmCommerceVars so
+    // later direct visits resolve without the click-through.
+    const legacyPendingContext = (() => {
+        if (!unsafeWindow.location.pathname.includes('/cpq/admin/')) return null;
+        try {
+            const pending = JSON.parse(localStorage.getItem('tmLegacyBmlPending') || 'null');
+            if (!pending?.varName || Date.now() - (pending.ts || 0) > 2 * 60 * 1000) return null;
+            localStorage.removeItem('tmLegacyBmlPending');
+            const actionId = new URLSearchParams(unsafeWindow.location.search).get('action_id');
+            if (actionId) {
+                try {
+                    const stored = JSON.parse(localStorage.getItem('tmCommerceVars') || '{}') || {};
+                    stored[`a:${actionId}`] = { v: pending.varName, t: Date.now() };
+                    localStorage.setItem('tmCommerceVars', JSON.stringify(stored));
+                } catch { /* best effort */ }
+            }
+            return pending;
+        } catch {
+            return null;
+        }
+    })();
+
+    // Legacy script names, best source first: the View Function click stash,
+    // then the harvested id → var map. Attribute formula editors name as the
+    // attribute; action scripts as the action var plus which formulas hook
+    // (the title only names the hook — identical for every action, so it
+    // can't be the name).
+    function getLegacyVarName() {
+        const attrVar = getLegacyCommerceVar('attr', getLegacyPageId('attribute_id'));
+        if (attrVar) return attrVar;
+        const actionVar = legacyPendingContext?.varName
+            || getLegacyCommerceVar('a', getLegacyPageId('action_id'));
+        if (!actionVar) return '';
+        const title = doc.title;
+        const hook = /before\s+formulas/i.test(title) ? '_beforeFormulas'
+            : /after\s+formulas/i.test(title) ? '_afterFormulas'
+                : /validat/i.test(title) ? '_validation'
+                    : legacyPendingContext?.hook ? `_${legacyPendingContext.hook}` : '';
+        return actionVar + hook;
+    }
+
     function getVsVarName() {
+        if (isLegacyBmlRoute()) {
+            const legacyName = getLegacyVarName();
+            if (legacyName) return legacyName;
+            // otherwise fall through: attribute formula and library editors
+            // carry the name in URL params or form inputs like modern pages
+        }
         const params = new URLSearchParams(unsafeWindow.location.search);
         const functionType = params.get('functionType') || '';
         const attributeName = params.get('attributeName');
@@ -1284,6 +1374,16 @@
             const value = el?.value ?? el?.textContent;
             if (value?.trim()) return value.trim();
         }
+        // Legacy last resort: the sanitized title. Collides across actions
+        // (every before-formulas script shares the area name) — the debug dump
+        // in openInVsCode shows what was missing when this happens.
+        if (isLegacyBmlRoute()) {
+            const title = doc.title.replace(/^.*?:\s*/, '').trim();
+            if (title) {
+                console.warn('[tm-vscode] falling back to title-derived name — action/attribute variable name was not resolvable.');
+                return title.replace(/\W+/g, '_').replace(/^_+|_+$/g, '');
+            }
+        }
         console.warn('[tm-vscode] varName not found. URL params:', unsafeWindow.location.search,
             'candidate inputs:', [...doc.querySelectorAll('input[name], input[id]')].slice(0, 40)
                 .map(i => `${i.name || i.id}=${(i.value || '').slice(0, 40)}`));
@@ -1292,6 +1392,13 @@
 
     // The BML source code to send. Probes the editors CPQ pages are known to use.
     function getVsFileContent() {
+        // EditArea (legacy JSPs): the hidden bm_script textarea only syncs on
+        // submit, so read the live value through editAreaLoader when present.
+        const legacyScript = unsafeWindow.document.querySelector('textarea[name="bm_script"]');
+        if (legacyScript) {
+            const text = unsafeWindow.editAreaLoader?.getValue?.(legacyScript.id) ?? legacyScript.value;
+            if (text?.trim()) return text;
+        }
         // CodeMirror (legacy pages attach the instance to the wrapper element)
         for (const wrapper of unsafeWindow.document.querySelectorAll('.CodeMirror')) {
             const text = wrapper.CodeMirror?.getValue?.();
@@ -1335,6 +1442,31 @@
         };
     }
 
+    // Diagnostics for legacy pages: dump everything the copy decision was
+    // based on, so misfiled copies show exactly which lookup came up empty.
+    function logLegacyDebug(envelope) {
+        const ids = Object.fromEntries(['area', 'process_id', 'document_id', 'action_id', 'attribute_id']
+            .map(name => [name, getLegacyPageId(name)]));
+        console.info('[tm-vscode] legacy page details', {
+            url: unsafeWindow.location.href,
+            title: doc.title,
+            ids,
+            pendingContext: legacyPendingContext || '(none)',
+            resolved: {
+                processVar: getLegacyCommerceVar('p', ids.process_id) || '(not harvested)',
+                documentVar: getLegacyCommerceVar('d', ids.document_id) || '(not harvested)',
+                actionVar: getLegacyCommerceVar('a', ids.action_id) || '(not harvested)',
+                attributeVar: getLegacyCommerceVar('attr', ids.attribute_id) || '(not harvested)'
+            },
+            tmCommerceVarsEntries: (() => {
+                try { return Object.keys(JSON.parse(localStorage.getItem('tmCommerceVars') || '{}')).length; } catch { return 'unreadable'; }
+            })(),
+            hiddenInputs: [...doc.querySelectorAll('input[type="hidden"][name]')].slice(0, 40)
+                .map(input => `${input.name}=${String(input.value).slice(0, 60)}`),
+            chosen: { fileGroup: envelope.fileGroup, varName: envelope.varName }
+        });
+    }
+
     function openInVsCode(event) {
         const button = event.currentTarget;
         try {
@@ -1342,6 +1474,7 @@
             // only falls back to the envelope's projectRoot when run elsewhere.
             const settings = getVsCodeSettings();
             const envelope = buildVsCodeEnvelope(settings);
+            if (isLegacyBmlRoute()) logLegacyDebug(envelope);
             if (!envelope.varName) throw new Error('Could not determine the script name — see the browser console for what was probed.');
             if (!envelope.content) throw new Error('Could not read the script contents — see the browser console for what was probed.');
             GM_setClipboard(JSON.stringify(envelope), 'text');
@@ -1358,6 +1491,10 @@
     const isBmlEditorRoute = () => currentRoute().includes('/bml/bml-edit');
     const isPipelineViewerRoute = () => currentRoute().includes('pipeline_viewer_config.jsp');
     const isBmlLibraryRoute = () => currentRoute().includes('/spring/bmllibrary');
+    // Legacy JSP BML editors (e.g. commerce rule actions via edit_rule_inputs.jsp)
+    // render an EditArea over a hidden bm_script textarea; detect by content,
+    // not path, since many admin JSPs embed the same editor.
+    const isLegacyBmlRoute = () => currentRoute().includes('/cpq/admin/') && Boolean(doc.querySelector('textarea[name="bm_script"]'));
 
     function ensureBmlEditorButtons() {
         ensureTesterInputPanel();
@@ -1415,10 +1552,41 @@
         }
     }
 
+    // Legacy JSP editors: slot the button into the Check / Save link row,
+    // falling back to a floating button.
+    function ensureLegacyBmlButton() {
+        if (doc.getElementById('tm-open-in-vscode')) return;
+        if (!doc.body) return;
+        const button = createButton('tm-open-in-vscode', '⧉ Copy for VSCode', openInVsCode);
+        // Each legacy action is its own table.plain-button[role=button] widget
+        // inside a <td> of a shared button row — anything inserted inside the
+        // Check widget gets hit by its click handling. Give our button its own
+        // sibling cell at the end of that row, and stop clicks from bubbling
+        // into the page's delegated handlers.
+        button.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+        });
+        const checkLink = [...doc.querySelectorAll('a.button-text')]
+            .find(candidate => /^check/i.test(candidate.textContent.trim()));
+        const widgetCell = checkLink?.closest('table.plain-button')?.closest('td');
+        if (widgetCell) {
+            const cell = doc.createElement('td');
+            cell.style.cssText = 'padding-left:16px;vertical-align:middle;';
+            cell.addEventListener('click', event => event.stopPropagation());
+            cell.append(button);
+            widgetCell.parentElement.append(cell);
+        } else {
+            button.style.cssText += 'position:fixed;right:20px;top:14px;z-index:2147483646;';
+            doc.body.append(button);
+        }
+    }
+
     function initializeCurrentRoute() {
         if (isBmlEditorRoute()) ensureBmlEditorButtons();
         if (isPipelineViewerRoute()) ensurePipelineCopyButton();
         if (isBmlLibraryRoute()) ensureBmlLibraryButton();
+        if (isLegacyBmlRoute()) ensureLegacyBmlButton();
     }
 
     const pageObserver = new MutationObserver(initializeCurrentRoute);

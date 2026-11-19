@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ General Improvements
 // @namespace    http://tampermonkey.net
-// @version      1.2
+// @version      1.3
 // @description  General CPQ quality of life tweaks
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -23,12 +23,17 @@
     'use strict';
 
     // APEX opens some editors (e.g. create-edit-attributes) in dialog iframes.
-    // Only the menu-definition tools apply inside frames; everything else
-    // (favicon, keep-alive, viewers) runs top-window only.
+    // Only the menu-definition tools and the View Function stash apply inside
+    // frames; everything else (favicon, keep-alive, viewers) runs top-window
+    // only. The stash MUST run in frames: the action editor dialog that hosts
+    // the View Function buttons is itself an iframe, so a top-only listener
+    // never sees the click.
     if (window.self !== window.top) {
         setupMenuListTools();
+        installViewFunctionContextStash();
         return;
     }
+    installViewFunctionContextStash();
 
     const SITE_NAME = window.location.host.split('.')[0];
     const FAVICON_WINDOW = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -776,6 +781,180 @@
 
 
     /***************************
+     * Shared commerce context helpers — APEX page items are page-number
+     * prefixed (P43_* on quote-detail-transaction, P45_* at line level), so
+     * item names are derived from apex.env.APP_PAGE_ID instead of hard-coding
+     * the prefix, with a rendered-item scan as fallback. The bare `_ID` item
+     * is the document id on both levels. tmCommerceVars (localStorage, shared
+     * across scripts) maps "p:/d:/a:/attr:<id>" → variable names.
+     ***************************/
+    const TM_COMMERCE_VARS_KEY = 'tmCommerceVars';
+    const TM_VAR_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+    const pageContextWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+    function readCommerceVars() {
+        try {
+            const stored = JSON.parse(localStorage.getItem(TM_COMMERCE_VARS_KEY) || '{}');
+            return stored && typeof stored === 'object' ? stored : {};
+        } catch {
+            return {};
+        }
+    }
+
+    function readApexItem(name) {
+        try { return pageContextWindow.apex?.item?.(name)?.getValue?.() || ''; } catch { return ''; }
+    }
+
+    // Resolve a page item by suffix without knowing the page number. When
+    // apex.env.APP_PAGE_ID is known, use ONLY that prefix: dialog regions from
+    // other pages render inline with their own prefixes (e.g. the P80 action
+    // editor inside the P45 line page, where P80_VARIABLE_NAME is the
+    // *action's* var), and a loose scan would adopt their items. The scan is
+    // the fallback for pages where APP_PAGE_ID is unavailable.
+    function apexItemBySuffix(suffix) {
+        const pageId = pageContextWindow.apex?.env?.APP_PAGE_ID;
+        if (pageId) return readApexItem(`P${pageId}_${suffix}`);
+        const exact = new RegExp(`^P\\d+_${suffix}$`);
+        for (const element of document.querySelectorAll(`[id$="_${suffix}"]`)) {
+            if (exact.test(element.id)) {
+                const value = readApexItem(element.id);
+                if (value) return value;
+            }
+        }
+        return '';
+    }
+
+    function getApexCommerceContext() {
+        return {
+            processId: apexItemBySuffix('PROCESS_ID') || readApexItem('PROCESSID'),
+            documentId: apexItemBySuffix('DOCUMENT_ID') || apexItemBySuffix('ID'),
+            processVar: apexItemBySuffix('CURRENT_PROCESS_VARIABLE_NAME') || apexItemBySuffix('PROCESS_VARIABLE_NAME'),
+            documentVar: apexItemBySuffix('VARIABLE_NAME')
+        };
+    }
+
+    /***************************
+     * Attribute/action "open in new tab" links — on the Manage Transaction
+     * (quote-detail-transaction) and Manage Transaction Line pages, the
+     * Attributes and Actions tab rows open in-page. Each row's NAME anchor
+     * carries the entity id (data-id; the row-actions menu button has
+     * "<id>,<var>" as fallback), and the detail pages are addressable with
+     * plain params (no checksum): ?processid=&documentid=&cm_attribute_id= /
+     * cm_action_id=&session=. The session param MUST be the current page's
+     * own (see Sessions & checksums in LESSONS.md). Prepends a ↗ link ahead
+     * of the name.
+     ***************************/
+    (function setupTransactionRowOpenLinks() {
+        const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+        const PAGE_PATTERN = /\/quote-detail-transaction(-line)?$/;
+        // The name span is block-level, so an inline icon would wrap onto its
+        // own line right above the name — float a clearly separated chip
+        // beside it instead (same visual language as .tm-varcopy).
+        GM_addStyle(`
+            .tm-row-open {
+                float: left;
+                margin: 1px 12px 0 0;
+                padding: 0 6px;
+                border: 1px solid #8b95d6;
+                border-radius: 4px;
+                color: #8b95d6;
+                text-decoration: none;
+                font-weight: 700;
+                line-height: 1.5;
+            }
+            .tm-row-open:hover {
+                color: #5b68c0;
+                border-color: #5b68c0;
+                background: rgba(139, 149, 214, 0.12);
+                text-decoration: none;
+            }
+        `);
+        const GRIDS = [
+            ['#attributesGrid', 'cm_attribute_id'],
+            ['#actionsGrid', 'cm_action_id']
+        ];
+        const diagnosed = new Set();
+
+        function getContext() {
+            const params = new URLSearchParams(pageWindow.location.search);
+            const apexContext = getApexCommerceContext();
+            return {
+                processid: params.get('processid') || apexContext.processId,
+                documentid: params.get('documentid') || apexContext.documentId,
+                session: params.get('session'),
+                debug: params.get('debug')
+            };
+        }
+
+        function rowEntityId(cell) {
+            const anchorId = cell.querySelector('a[data-id]')?.dataset.id;
+            if (anchorId) return anchorId;
+            return cell.closest('tr')?.querySelector('button[data-id]')?.dataset.id?.split(',')[0] || '';
+        }
+
+        function ensureRowLinks() {
+            if (!PAGE_PATTERN.test(pageWindow.location.pathname)) return;
+            const context = getContext();
+            if (!context.processid || !context.documentid || !context.session) {
+                if (!diagnosed.has('context') && document.querySelector(GRIDS[0][0] + ', ' + GRIDS[1][0])) {
+                    diagnosed.add('context');
+                    console.warn('[tm-rowlinks] missing context — no open links will be added', context);
+                }
+                return;
+            }
+            GRIDS.forEach(([region, idParam]) => {
+                // Column headers differ per grid: NAME on attributes,
+                // ACTION_NAME on actions.
+                document.querySelectorAll(`${region} td[headers="NAME"], ${region} td[headers="ACTION_NAME"]`).forEach(cell => {
+                    if (cell.querySelector('.tm-row-open')) return;
+                    const entityId = rowEntityId(cell);
+                    if (!/^\d+$/.test(entityId)) return;
+                    const url = new URL(pageWindow.location.origin + pageWindow.location.pathname);
+                    url.searchParams.set('processid', context.processid);
+                    url.searchParams.set('documentid', context.documentid);
+                    url.searchParams.set(idParam, entityId);
+                    if (context.debug) url.searchParams.set('debug', context.debug);
+                    url.searchParams.set('session', context.session);
+                    const link = document.createElement('a');
+                    link.className = 'tm-row-open';
+                    link.href = url.toString();
+                    link.target = '_blank';
+                    link.rel = 'noopener';
+                    link.textContent = '↗';
+                    link.title = 'Open in new tab';
+                    // The grid opens rows in-page on click — keep that behavior
+                    // off our link.
+                    link.addEventListener('click', event => event.stopPropagation());
+                    cell.prepend(link);
+                });
+                // One-shot diagnostics: grid rendered rows but nothing was linkable
+                if (!diagnosed.has(region)) {
+                    const grid = document.querySelector(region);
+                    const rows = grid?.querySelectorAll('tbody tr');
+                    if (grid && rows?.length && !grid.querySelector('.tm-row-open')) {
+                        diagnosed.add(region);
+                        const firstRow = rows[0];
+                        console.warn(`[tm-rowlinks] ${region} has rows but no open links were added`, {
+                            rowCount: rows.length,
+                            cellHeaders: [...(firstRow.cells || [])].map(cellEl => cellEl.getAttribute('headers')),
+                            dataIdCarriers: [...firstRow.querySelectorAll('[data-id]')].map(el => `${el.tagName}#${el.id || ''} data-id=${el.dataset.id}`),
+                            firstRowSample: firstRow.innerHTML.slice(0, 500)
+                        });
+                    }
+                }
+            });
+        }
+
+        const observer = new MutationObserver(ensureRowLinks);
+        const start = () => {
+            observer.observe(document.body, { childList: true, subtree: true });
+            ensureRowLinks();
+        };
+        if (document.body) start();
+        else document.addEventListener('DOMContentLoaded', start, { once: true });
+    })();
+
+    /***************************
      * APEX report "Show all" — paginated admin reports (e.g. Manage Transaction
      * Line attributes) fetch 30 rows at a time via an AJAX POST whose paging
      * window travels as plain form fields. Clicking our button triggers the
@@ -830,53 +1009,267 @@
     })();
 
     /***************************
-     * Session keep-alive — re-fetches the current page in the background every
-     * few minutes so the session (APEX on ords pages, JSP on /cpq pages) stays
-     * warm while you're actually working. Gated on recent activity/visibility
-     * so an abandoned machine still times out, and coordinated across tabs via
-     * localStorage so only one tab pings per interval.
+     * Session expiry guard — no background traffic. Watches the page's own
+     * fetch/XHR responses for the telltale bounce to IDCS/SSO login (an expired
+     * session 200s after redirecting there, so failures are otherwise silent)
+     * and raises a banner offering re-auth in a new tab. Re-authenticating in
+     * another tab restores the cookies for this origin, so the original tab
+     * keeps its unsaved work and the failed action can simply be retried.
      ***************************/
-    (function setupSessionKeepAlive() {
-        const ENABLED_KEY = 'keepAliveEnabled';
-        const LAST_PING_KEY = 'tmKeepAliveLastPing'; // shared across tabs on this origin
-        const PING_INTERVAL_MS = 4 * 60 * 1000;
-        const IDLE_LIMIT_MS = 30 * 60 * 1000;
-        let enabled = GM_getValue(ENABLED_KEY, true);
-        let lastActivity = Date.now();
+    (function setupSessionExpiryGuard() {
+        const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+        const ENABLED_KEY = 'expiryGuardEnabled';
+        // Default OFF: at least one false positive has been observed and the
+        // detection isn't trustworthy yet. Opt in via the Tampermonkey menu;
+        // detections are always console-logged so true vs false positives can
+        // be studied without UI noise.
+        let enabled = GM_getValue(ENABLED_KEY, false);
         let menuId = null;
-
-        ['pointerdown', 'keydown', 'mousemove', 'scroll'].forEach(type =>
-            window.addEventListener(type, () => { lastActivity = Date.now(); }, { passive: true, capture: true })
-        );
 
         function registerMenu() {
             if (menuId !== null) GM_unregisterMenuCommand(menuId);
-            menuId = GM_registerMenuCommand(`Session keep-alive: ${enabled ? 'ON' : 'OFF'} (toggle)`, () => {
+            menuId = GM_registerMenuCommand(`Session expiry guard: ${enabled ? 'ON' : 'OFF'} (toggle)`, () => {
                 enabled = !enabled;
                 GM_setValue(ENABLED_KEY, enabled);
+                if (!enabled) document.getElementById('tm-session-expired-banner')?.remove();
                 registerMenu();
             });
         }
         registerMenu();
 
-        async function ping() {
-            if (!enabled) return;
-            // Let the session expire naturally if the user walked away
-            const active = document.visibilityState === 'visible' || Date.now() - lastActivity < IDLE_LIMIT_MS;
-            if (!active) return;
-            // Another tab may have pinged already this interval
-            const lastPing = Number(localStorage.getItem(LAST_PING_KEY) || 0);
-            if (Date.now() - lastPing < PING_INTERVAL_MS - 5000) return;
-            localStorage.setItem(LAST_PING_KEY, String(Date.now()));
+        // A same-origin request should never end up cross-origin — when it does,
+        // it was an auth redirect (IDCS lives on its own host). Same-origin login
+        // paths are a secondary signal.
+        function looksLikeLoginBounce(finalUrl) {
+            if (!finalUrl) return false;
             try {
-                await fetch(window.location.href, { credentials: 'same-origin', cache: 'no-store' });
-            } catch (error) {
-                console.warn('Session keep-alive ping failed:', error.message);
+                const url = new URL(finalUrl, pageWindow.location.href);
+                if (url.origin !== pageWindow.location.origin) return /idcs|identity|oam|sso|login/i.test(url.host + url.pathname);
+                return /\/sso\/|login\.jsp/i.test(url.pathname);
+            } catch {
+                return false;
             }
         }
 
-        setInterval(ping, 60 * 1000);
+        function isSameOriginRequest(input) {
+            try {
+                const requestUrl = input instanceof pageWindow.Request ? input.url : String(input);
+                return new URL(requestUrl, pageWindow.location.href).origin === pageWindow.location.origin;
+            } catch {
+                return false;
+            }
+        }
+
+        function showBanner() {
+            if (!enabled || document.getElementById('tm-session-expired-banner') || !document.body) return;
+            const banner = document.createElement('div');
+            banner.id = 'tm-session-expired-banner';
+            banner.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;display:flex;gap:12px;align-items:center;justify-content:center;padding:10px 16px;background:#b00020;color:#fff;font:14px/1.4 system-ui,sans-serif;box-shadow:0 2px 6px rgba(0,0,0,.35);';
+            const text = document.createElement('span');
+            text.textContent = 'CPQ session expired — requests are bouncing to login. Re-authenticate in a new tab, then retry your last action here; this page and any unsaved work stay untouched.';
+            const buttonStyle = 'cursor:pointer;border:1px solid #fff;border-radius:4px;padding:4px 12px;font:inherit;background:#fff;color:#b00020;';
+            const reauth = document.createElement('button');
+            reauth.type = 'button';
+            reauth.textContent = 'Re-authenticate in new tab';
+            reauth.style.cssText = buttonStyle;
+            reauth.addEventListener('click', () => pageWindow.open(pageWindow.location.origin + '/', '_blank'));
+            const dismiss = document.createElement('button');
+            dismiss.type = 'button';
+            dismiss.textContent = 'Dismiss';
+            dismiss.style.cssText = buttonStyle + 'background:transparent;color:#fff;';
+            dismiss.addEventListener('click', () => banner.remove());
+            banner.append(text, reauth, dismiss);
+            document.body.append(banner);
+        }
+
+        function inspectResponse(finalUrl, status) {
+            if (status === 401 || looksLikeLoginBounce(finalUrl)) {
+                // Always log, even when the banner is disabled — this is the
+                // data needed to separate real expiries from false positives.
+                console.warn('[tm-session] possible session expiry detected', { finalUrl, status, bannerEnabled: enabled });
+                showBanner();
+            } else if (status > 0 && status < 400) {
+                // A later same-origin success means the session is live again
+                document.getElementById('tm-session-expired-banner')?.remove();
+            }
+        }
+
+        const originalFetch = pageWindow.fetch;
+        pageWindow.fetch = function (...args) {
+            const result = originalFetch.apply(this, args);
+            try {
+                if (isSameOriginRequest(args[0])) {
+                    result.then(response => inspectResponse(response.url, response.status), () => {});
+                }
+            } catch { /* never interfere with the page's own request handling */ }
+            return result;
+        };
+
+        const xhrProto = pageWindow.XMLHttpRequest.prototype;
+        const originalOpen = xhrProto.open;
+        xhrProto.open = function (method, url, ...rest) {
+            try {
+                this._tmSameOrigin = isSameOriginRequest(url);
+                if (this._tmSameOrigin && !this._tmExpiryHooked) {
+                    this._tmExpiryHooked = true;
+                    this.addEventListener('loadend', () => {
+                        if (this._tmSameOrigin) inspectResponse(this.responseURL, this.status);
+                    });
+                }
+            } catch { /* never interfere with the page's own request handling */ }
+            return originalOpen.call(this, method, url, ...rest);
+        };
     })();
+
+    /***************************
+     * Commerce process/document variable-name harvest — legacy BML editor
+     * pages (edit_rule_inputs.jsp etc.) only carry numeric process_id /
+     * document_id, but the "Copy for VSCode" path in bml-editor.user.js needs
+     * the variable names. Sources, best first: (1) grid row anchors that carry
+     * data-id + data-varname + data-table-name (attributes/actions grids on
+     * the transaction pages — no auth needed, unlike the CPQ APIs BigTools
+     * used); (2) page items via the page-agnostic context helpers; (3) admin
+     * pages rendering process_id/document_id/action_id links inside table
+     * rows with a "Variable Name" column. All land in shared localStorage
+     * tmCommerceVars ("p:/d:/a:/attr:<id>").
+     * admin-quick-links.user.js also writes process entries here.
+     ***************************/
+    (function setupCommerceVarHarvest() {
+
+        function putVar(stored, kind, id, varName) {
+            if (!id || !varName || !TM_VAR_NAME_PATTERN.test(varName)) return false;
+            const key = `${kind}:${id}`;
+            if (stored[key]?.v === varName) return false;
+            stored[key] = { v: varName, t: Date.now() };
+            return true;
+        }
+
+        function harvestApexItems(stored) {
+            const context = getApexCommerceContext();
+            let changed = putVar(stored, 'p', context.processId, context.processVar);
+            changed = putVar(stored, 'd', context.documentId, context.documentVar) || changed;
+            return changed;
+        }
+
+        // Grid rows pair entity id and variable name directly on the NAME
+        // anchor. Attribute rows carry data-varname + data-table-name
+        // (bm_cm_attribute / bm_cm_array_attr_set ...); action rows carry
+        // data-action-var-name (+ data-doc-id) instead.
+        function harvestGridRowData(stored) {
+            let changed = false;
+            document.querySelectorAll('a[data-id][data-varname][data-table-name]').forEach(anchor => {
+                const kind = /action/i.test(anchor.dataset.tableName) ? 'a' : 'attr';
+                changed = putVar(stored, kind, anchor.dataset.id, anchor.dataset.varname) || changed;
+            });
+            document.querySelectorAll('a[data-id][data-action-var-name]').forEach(anchor => {
+                changed = putVar(stored, 'a', anchor.dataset.id, anchor.dataset.actionVarName) || changed;
+            });
+            return changed;
+        }
+
+        function harvest() {
+            const links = document.querySelectorAll('a[href*="process_id="], a[href*="document_id="], a[href*="action_id="]');
+            const stored = readCommerceVars();
+            let changed = harvestApexItems(stored);
+            changed = harvestGridRowData(stored) || changed;
+
+            // The variable-name cell is found via the table's own header row, so
+            // this works on legacy JSP tables and APEX reports alike.
+            function varNameCellIndex(table) {
+                const headers = table.querySelectorAll('tr th, tr:first-child td');
+                for (let i = 0; i < headers.length; i++) {
+                    if (/variable\s*name/i.test(headers[i].textContent)) return i;
+                }
+                return -1;
+            }
+
+            links.forEach(link => {
+                const row = link.closest('tr');
+                const table = row?.closest('table');
+                if (!row || !table) return;
+                const index = varNameCellIndex(table);
+                if (index < 0) return;
+                const varName = row.cells?.[index]?.textContent.trim();
+                if (!varName) return;
+                // A row's link carries its ancestors' ids too (an action links
+                // with action_id + document_id + process_id) — key by the most
+                // specific id, which is what the row is "about".
+                const actionId = /action_id=(\d+)/.exec(link.href)?.[1];
+                const docId = /document_id=(\d+)/.exec(link.href)?.[1];
+                const processId = /process_id=(\d+)/.exec(link.href)?.[1];
+                changed = (actionId
+                    ? putVar(stored, 'a', actionId, varName)
+                    : docId
+                        ? putVar(stored, 'd', docId, varName)
+                        : putVar(stored, 'p', processId, varName)) || changed;
+            });
+            if (changed) localStorage.setItem(TM_COMMERCE_VARS_KEY, JSON.stringify(stored));
+        }
+        const observer = new MutationObserver(harvest);
+        const start = () => {
+            observer.observe(document.body, { childList: true, subtree: true });
+            harvest();
+        };
+        if (document.body) start();
+        else document.addEventListener('DOMContentLoaded', start, { once: true });
+    })();
+
+    /***************************
+     * "View Function" click stash — the advanced-function buttons on the APEX
+     * action editor (a dialog with its own page prefix, e.g.
+     * p80AdvancedModifyBeforeFormulasBtn) are plain buttons whose navigation
+     * happens inside APEX dynamic actions, so there is no URL to augment.
+     * Capture the context at click time (the button id carries the page
+     * number → P<n>_VARIABLE_NAME is the action's var; the id/class names the
+     * hook) into localStorage; bml-editor.user.js consumes it when the legacy
+     * editor loads moments later. Self-contained (no top-level helpers): it
+     * also runs inside dialog iframes, where process/document context is read
+     * from the hosting top window.
+     ***************************/
+    function installViewFunctionContextStash() {
+        const frameWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+        const inFrame = window.self !== window.top;
+
+        function readItem(win, name) {
+            try { return win.apex?.item?.(name)?.getValue?.() || ''; } catch { return ''; }
+        }
+
+        function itemBySuffix(win, suffix) {
+            try {
+                const pageId = win.apex?.env?.APP_PAGE_ID;
+                return pageId ? readItem(win, `P${pageId}_${suffix}`) : '';
+            } catch { return ''; }
+        }
+
+        document.addEventListener('click', event => {
+            const button = event.target.closest?.('button, a, [role="button"]');
+            if (!button) return;
+            if (!/view function/i.test(`${button.title || ''} ${button.textContent || ''}`)) return;
+            const pageNum = /^p(\d+)/i.exec(button.id)?.[1];
+            const varName = (pageNum && readItem(frameWindow, `P${pageNum}_VARIABLE_NAME`))
+                || itemBySuffix(frameWindow, 'VARIABLE_NAME');
+            if (!varName) {
+                console.warn('[tm-vscode] View Function clicked but no variable name found',
+                    { buttonId: button.id, pageNum, inFrame, appPageId: frameWindow.apex?.env?.APP_PAGE_ID });
+                return;
+            }
+            const marker = `${button.id} ${button.className}`;
+            const hook = /before/i.test(marker) ? 'beforeFormulas'
+                : /after/i.test(marker) ? 'afterFormulas'
+                    : /validat/i.test(marker) ? 'validation' : '';
+            // Process/document context lives on the hosting page, not the dialog
+            let hostWindow = frameWindow;
+            try {
+                if (inFrame && frameWindow.top) hostWindow = frameWindow.top;
+            } catch { /* cross-origin top — keep the frame */ }
+            const processVar = itemBySuffix(hostWindow, 'CURRENT_PROCESS_VARIABLE_NAME')
+                || itemBySuffix(hostWindow, 'PROCESS_VARIABLE_NAME');
+            const documentVar = itemBySuffix(hostWindow, 'VARIABLE_NAME');
+            const stash = { varName, hook, processVar, documentVar, ts: Date.now() };
+            localStorage.setItem('tmLegacyBmlPending', JSON.stringify(stash));
+            console.info('[tm-vscode] View Function context stashed', { ...stash, inFrame });
+        }, true);
+    }
 
     /***************************
      * Rule variable-name harvest — the rule editor page doesn't expose the
@@ -1061,12 +1454,12 @@
      * Variable-name copy — on attribute list reports (commerce
      * quote-detail-transaction(-line) and config-detail-attributes alike), the
      * "Variable Name" column renders as td[headers=VARIABLE_NAME]. Add a small
-     * hover-visible copy button to each cell.
+     * always-visible copy button (dimmed until hover) to each cell.
      ***************************/
     (function setupVarNameCopy() {
         GM_addStyle(`
             .tm-varcopy {
-                margin-right: 4px;
+                margin-right: 8px;
                 padding: 0 2px;
                 background: none;
                 border: none;
@@ -1074,10 +1467,10 @@
                 font-size: 16px;
                 line-height: 1;
                 cursor: pointer;
-                opacity: 0;
+                opacity: 0.65;
                 vertical-align: middle;
             }
-            td:hover > .tm-varcopy, .tm-varcopy:focus-visible { opacity: 1; }
+            td:hover > .tm-varcopy, .tm-varcopy:hover, .tm-varcopy:focus-visible { opacity: 1; }
             .tm-varcopy:hover { color: #5b68c0; }
         `);
 
