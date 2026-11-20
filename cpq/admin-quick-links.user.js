@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ Admin Quick Links
 // @namespace    http://tampermonkey.net
-// @version      1.4
+// @version      1.5
 // @description  Provides quick access to known configuration pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -304,6 +304,39 @@
             user-select: none;
         }
         #tm-error-log-btn:hover { background: var(--tm-accent); }
+
+        /* Pinned favorite tabs, stacked under the error-log tab */
+        .tm-fav-pin {
+            position: absolute;
+            left: -32px;
+            width: 32px;
+            height: 32px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: 1px solid var(--tm-line);
+            border-right: none;
+            border-radius: 10px 0 0 10px;
+            box-shadow: -3px 3px 10px var(--tm-shadow);
+            font-size: 14px;
+            font-weight: 700;
+            cursor: pointer;
+            user-select: none;
+            text-decoration: none;
+        }
+        .tm-fav-pin:hover { filter: brightness(1.2); text-decoration: none; }
+        .tm-pin-btn { opacity: 0.55; }
+        .tm-pin-btn.active, .tm-pin-btn:hover { opacity: 1; }
+        .tm-pin-color {
+            width: 18px;
+            height: 18px;
+            padding: 0;
+            border: 1px solid var(--tm-line);
+            border-radius: 4px;
+            background: none;
+            cursor: pointer;
+            flex: none;
+        }
 
         /* Header & content */
         .tm-sidebar-header {
@@ -952,6 +985,7 @@
         'Logs': [
             ['Administration Logs', '/cpq/adminaudit/view_admin_logs.jsp'],
             ['Diagnostic Logs', '/fscmUI/redwood/cx-cpq/application/container/diagnostic-logs'],
+            ['Diagnostic Logs (API)', '/cpq/rest/v19/errorLog?limit=50&orderby=logTime:desc'],
             ['Error Logs', '/cpq/admin/log/edit_logging_properties.jsp'],
             ['Performance Logs', '/cpq/admin/pages/performanceLogsList']
         ],
@@ -998,6 +1032,11 @@
 
     const FAV_KEY = `adminFavorites_${SITE_NAME}`;
     const FAV_GROUP = 'Favorites';
+    // Pinned favorites ride as colored side tabs under the toggle, like the
+    // error-log tab. { [linkKey]: '#rrggbb' } — presence means pinned.
+    const FAV_PIN_KEY = `favPins_${SITE_NAME}`;
+    const DEFAULT_PIN_COLOR = '#8b95d6';
+    let favPins = JSON.parse(GM_getValue(FAV_PIN_KEY, '{}'));
     const CUSTOM_GROUP = 'Custom Links';
     const CUSTOM_KEY = `customLinks_${SITE_NAME}`;
     let customLinks = JSON.parse(GM_getValue(CUSTOM_KEY, '[]'));
@@ -1068,15 +1107,40 @@
         ADMIN_ITEMS.delete(key);
         GM_setValue(CUSTOM_KEY, JSON.stringify(customLinks));
         GM_setValue(FAV_KEY, JSON.stringify(adminFavorites));
+        if (key in favPins) {
+            delete favPins[key];
+            GM_setValue(FAV_PIN_KEY, JSON.stringify(favPins));
+            renderPinnedFavorites();
+        }
         renderAdminLinks();
     }
 
     function toggleFavorite(key) {
-        adminFavorites = adminFavorites.includes(key)
+        const removing = adminFavorites.includes(key);
+        adminFavorites = removing
             ? adminFavorites.filter(k => k !== key)
             : [...adminFavorites, key];
         GM_setValue(FAV_KEY, JSON.stringify(adminFavorites));
+        if (removing && key in favPins) {
+            delete favPins[key];
+            GM_setValue(FAV_PIN_KEY, JSON.stringify(favPins));
+            renderPinnedFavorites();
+        }
         renderAdminLinks();
+    }
+
+    function togglePin(key) {
+        if (key in favPins) delete favPins[key];
+        else favPins[key] = DEFAULT_PIN_COLOR;
+        GM_setValue(FAV_PIN_KEY, JSON.stringify(favPins));
+        renderPinnedFavorites();
+        renderAdminLinks();
+    }
+
+    function setPinColor(key, color) {
+        favPins[key] = color;
+        GM_setValue(FAV_PIN_KEY, JSON.stringify(favPins));
+        renderPinnedFavorites();
     }
 
     function buildAdminGroup(name, items, isFavorites) {
@@ -1129,6 +1193,26 @@
             fav.addEventListener('click', () => toggleFavorite(key));
 
             linkRow.append(a, fav);
+            if (isFavorites) {
+                const pinned = key in favPins;
+                const pin = document.createElement('button');
+                pin.type = 'button';
+                pin.className = 'tm-fav-btn tm-pin-btn';
+                pin.classList.toggle('active', pinned);
+                pin.textContent = '📌';
+                pin.title = pinned ? 'Unpin from sidebar tabs' : 'Pin as a sidebar tab';
+                pin.addEventListener('click', () => togglePin(key));
+                linkRow.append(pin);
+                if (pinned) {
+                    const colorInput = document.createElement('input');
+                    colorInput.type = 'color';
+                    colorInput.className = 'tm-pin-color';
+                    colorInput.value = favPins[key];
+                    colorInput.title = 'Pin tab color';
+                    colorInput.addEventListener('input', () => setPinColor(key, colorInput.value));
+                    linkRow.append(colorInput);
+                }
+            }
             if (category === CUSTOM_GROUP) {
                 const remove = document.createElement('button');
                 remove.type = 'button';
@@ -1500,9 +1584,59 @@
     });
     sidebar.appendChild(errorLogBtn);
 
-    function positionErrorLogBtn() {
-        errorLogBtn.style.top = `${toggleBtn.offsetTop + toggleBtn.offsetHeight + 6}px`;
+    // Pinned favorites render as colored tabs stacked below the error-log tab.
+    // The glyph is the link's first letter; the full path is in the tooltip.
+    function pinTextColor(hex) {
+        const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+        return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#1d2130' : '#fffefe';
     }
+
+    function renderPinnedFavorites() {
+        sidebar.querySelectorAll('.tm-fav-pin').forEach(el => el.remove());
+        const pinItems = Object.entries(favPins)
+            .map(([key, color]) => ({ color, item: ADMIN_ITEMS.get(key) }))
+            .filter(({ item }) => item);
+        // Single first letter normally; when two pins share one (Data Tables vs
+        // Diagnostic Logs), the colliding ones switch to two-letter initials.
+        const firstLetter = text => text.trim()[0]?.toUpperCase() || '•';
+        const initials = text => {
+            const words = text.trim().split(/\s+/);
+            return words.length > 1
+                ? (words[0][0] + words[1][0]).toUpperCase()
+                : text.trim().slice(0, 2).toUpperCase() || '•';
+        };
+        const letterCounts = {};
+        pinItems.forEach(({ item }) => {
+            const letter = firstLetter(item.text);
+            letterCounts[letter] = (letterCounts[letter] || 0) + 1;
+        });
+        pinItems.forEach(({ color, item }) => {
+            const tab = document.createElement('a');
+            tab.className = 'tm-fav-pin';
+            tab.href = adminHref(item.path);
+            tab.target = '_blank';
+            tab.rel = 'noopener';
+            const glyph = letterCounts[firstLetter(item.text)] > 1 ? initials(item.text) : firstLetter(item.text);
+            tab.textContent = glyph;
+            if (glyph.length > 1) tab.style.fontSize = '11px';
+            tab.title = `${item.category} › ${item.text}`;
+            tab.style.background = color;
+            tab.style.color = pinTextColor(color);
+            sidebar.appendChild(tab);
+        });
+        positionErrorLogBtn();
+    }
+
+    function positionErrorLogBtn() {
+        let top = toggleBtn.offsetTop + toggleBtn.offsetHeight + 6;
+        errorLogBtn.style.top = `${top}px`;
+        top += (errorLogBtn.offsetHeight || 32) + 4;
+        sidebar.querySelectorAll('.tm-fav-pin').forEach(tab => {
+            tab.style.top = `${top}px`;
+            top += (tab.offsetHeight || 32) + 4;
+        });
+    }
+    renderPinnedFavorites();
 
     const savedTop = parseInt(GM_getValue(TOGGLE_POS_KEY, ''), 10);
     if (!Number.isNaN(savedTop)) toggleBtn.style.top = `${clampTop(savedTop)}px`;
