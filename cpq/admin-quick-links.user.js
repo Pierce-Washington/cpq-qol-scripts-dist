@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ Admin Quick Links
 // @namespace    http://tampermonkey.net
-// @version      1.5
+// @version      1.6
 // @description  Provides quick access to known configuration pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -13,6 +13,7 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_addStyle
+// @grant        GM_registerMenuCommand
 // @noframes
 // ==/UserScript==
 (function () {
@@ -63,9 +64,14 @@
         if (!here.pathname.endsWith('/quote-detail-about')) return;
         if (here.searchParams.get('current_process_id') !== String(pending.processId)) return;
         const session = here.searchParams.get('session');
-        const target = `${here.origin}/ords/r/cx-cpq/administration/${pending.page}` +
-            (session ? `?session=${encodeURIComponent(session)}` : '');
-        window.location.replace(target);
+        // Carry the original page's own params (deep-link context like
+        // processid/documentid) — but never a stale session or checksum.
+        const target = new URL(`${here.origin}/ords/r/cx-cpq/administration/${pending.page}`);
+        Object.entries(pending.params || {}).forEach(([key, value]) => {
+            if (/^[a-z0-9_]+$/i.test(key) && key !== 'session' && key !== 'cs') target.searchParams.set(key, value);
+        });
+        if (session) target.searchParams.set('session', session);
+        window.location.replace(target.toString());
     })();
 
 
@@ -284,8 +290,8 @@
         #tm-sidebar-toggle:hover { background: var(--tm-accent-hover); }
         #tm-sidebar-toggle.dragging { cursor: grabbing; }
 
-        /* Error-log popup tab, pinned under the sidebar toggle */
-        #tm-error-log-btn {
+        /* Error-log + session-refresh popup tabs, pinned under the sidebar toggle */
+        #tm-error-log-btn, #tm-session-refresh-btn {
             position: absolute;
             left: -32px;
             width: 32px;
@@ -303,7 +309,7 @@
             cursor: pointer;
             user-select: none;
         }
-        #tm-error-log-btn:hover { background: var(--tm-accent); }
+        #tm-error-log-btn:hover, #tm-session-refresh-btn:hover { background: var(--tm-accent); }
 
         /* Pinned favorite tabs, stacked under the error-log tab */
         .tm-fav-pin {
@@ -673,6 +679,17 @@
     sidebar.querySelector('[data-section="config"]').classList.toggle('tm-empty', !CONFIG_DIR.children?.length);
     sidebar.querySelector('[data-section="process"]').classList.toggle('tm-empty', !COMMERCE_DIR.some(process => process?.id));
 
+    const FAV_PIN_KEY = `favPins_${SITE_NAME}`;
+    const DEFAULT_PIN_COLOR = '#8b95d6';
+    let favPins = JSON.parse(GM_getValue(FAV_PIN_KEY, '{}'));
+    // Pins can be admin links, config nodes (key cfg:<nodeKey>), or process
+    // pages (key proc:<pid>:<page>); entries are { kind, color, ... }. v1
+    // stored bare color strings for admin pins — normalize those.
+    Object.keys(favPins).forEach(key => {
+        if (typeof favPins[key] === 'string') favPins[key] = { kind: 'admin', color: favPins[key] };
+    });
+    function savePins() { GM_setValue(FAV_PIN_KEY, JSON.stringify(favPins)); }
+
     // Section and process group state persists across pages
     const SECTION_STATE_KEY = `sectionState_${SITE_NAME}`;
     const sectionState = JSON.parse(GM_getValue(SECTION_STATE_KEY, '{}'));
@@ -855,7 +872,10 @@
     function refreshSuggestedProcessLinks() {
         signedLinkStore = loadSignedProcessLinks();
         suggestedProcessLinks.forEach(({ row, text, page, processId }) => {
-            row.replaceChildren(makeProcessLink(text, page, processId));
+            row.replaceChildren(
+                makeProcessLink(text, page, processId),
+                makePinControls(`proc:${processId}:${page}`, { kind: 'process', text, page, processId: String(processId) })
+            );
         });
     }
 
@@ -1034,9 +1054,6 @@
     const FAV_GROUP = 'Favorites';
     // Pinned favorites ride as colored side tabs under the toggle, like the
     // error-log tab. { [linkKey]: '#rrggbb' } — presence means pinned.
-    const FAV_PIN_KEY = `favPins_${SITE_NAME}`;
-    const DEFAULT_PIN_COLOR = '#8b95d6';
-    let favPins = JSON.parse(GM_getValue(FAV_PIN_KEY, '{}'));
     const CUSTOM_GROUP = 'Custom Links';
     const CUSTOM_KEY = `customLinks_${SITE_NAME}`;
     let customLinks = JSON.parse(GM_getValue(CUSTOM_KEY, '[]'));
@@ -1129,18 +1146,44 @@
         renderAdminLinks();
     }
 
-    function togglePin(key) {
+    function togglePin(key, entry) {
         if (key in favPins) delete favPins[key];
-        else favPins[key] = DEFAULT_PIN_COLOR;
-        GM_setValue(FAV_PIN_KEY, JSON.stringify(favPins));
+        else favPins[key] = { color: DEFAULT_PIN_COLOR, kind: 'admin', ...entry };
+        savePins();
         renderPinnedFavorites();
         renderAdminLinks();
+        renderConfigTree();
+        refreshSuggestedProcessLinks();
     }
 
     function setPinColor(key, color) {
-        favPins[key] = color;
-        GM_setValue(FAV_PIN_KEY, JSON.stringify(favPins));
+        if (favPins[key]) favPins[key].color = color;
+        savePins();
         renderPinnedFavorites();
+    }
+
+    // Shared pin toggle + color picker controls for any link row
+    function makePinControls(key, entry) {
+        const fragment = document.createDocumentFragment();
+        const pinned = key in favPins;
+        const pin = document.createElement('button');
+        pin.type = 'button';
+        pin.className = 'tm-fav-btn tm-pin-btn';
+        pin.classList.toggle('active', pinned);
+        pin.textContent = '📌';
+        pin.title = pinned ? 'Unpin from sidebar tabs' : 'Pin as a sidebar tab';
+        pin.addEventListener('click', () => togglePin(key, entry));
+        fragment.append(pin);
+        if (pinned) {
+            const colorInput = document.createElement('input');
+            colorInput.type = 'color';
+            colorInput.className = 'tm-pin-color';
+            colorInput.value = favPins[key].color || DEFAULT_PIN_COLOR;
+            colorInput.title = 'Pin tab color';
+            colorInput.addEventListener('input', () => setPinColor(key, colorInput.value));
+            fragment.append(colorInput);
+        }
+        return fragment;
     }
 
     function buildAdminGroup(name, items, isFavorites) {
@@ -1193,26 +1236,7 @@
             fav.addEventListener('click', () => toggleFavorite(key));
 
             linkRow.append(a, fav);
-            if (isFavorites) {
-                const pinned = key in favPins;
-                const pin = document.createElement('button');
-                pin.type = 'button';
-                pin.className = 'tm-fav-btn tm-pin-btn';
-                pin.classList.toggle('active', pinned);
-                pin.textContent = '📌';
-                pin.title = pinned ? 'Unpin from sidebar tabs' : 'Pin as a sidebar tab';
-                pin.addEventListener('click', () => togglePin(key));
-                linkRow.append(pin);
-                if (pinned) {
-                    const colorInput = document.createElement('input');
-                    colorInput.type = 'color';
-                    colorInput.className = 'tm-pin-color';
-                    colorInput.value = favPins[key];
-                    colorInput.title = 'Pin tab color';
-                    colorInput.addEventListener('input', () => setPinColor(key, colorInput.value));
-                    linkRow.append(colorInput);
-                }
-            }
+            if (isFavorites) linkRow.append(makePinControls(key, { kind: 'admin' }));
             if (category === CUSTOM_GROUP) {
                 const remove = document.createElement('button');
                 remove.type = 'button';
@@ -1460,6 +1484,7 @@
             fav.title = isFav ? 'Remove from favorites' : 'Add to favorites';
             fav.addEventListener('click', () => toggleConfigFavorite(li.dataset.key));
             row.append(fav);
+            if (isActive) row.append(makePinControls(`cfg:${li.dataset.key}`, { kind: 'config' }));
         }
         li.appendChild(row);
         parentUl.appendChild(li);
@@ -1584,6 +1609,64 @@
     });
     sidebar.appendChild(errorLogBtn);
 
+    // Session re-establish tab: the APEX session (URL `session` param) dies
+    // independently of the /cpq REST session — a page can throw session
+    // errors while REST probes report healthy. Opening the same page WITHOUT
+    // the stale session/cs params routes through auth and mints a fresh APEX
+    // session in a new tab (this tab's unsaved state stays untouched). On
+    // non-APEX pages it opens a /cpq page to refresh the JSP/SSO side.
+    const sessionRefreshBtn = document.createElement('button');
+    sessionRefreshBtn.type = 'button';
+    sessionRefreshBtn.id = 'tm-session-refresh-btn';
+    sessionRefreshBtn.textContent = '⟳';
+    sessionRefreshBtn.title = 'Re-establish session (opens this page with a fresh session in a new tab)';
+    sessionRefreshBtn.setAttribute('aria-label', sessionRefreshBtn.title);
+    sessionRefreshBtn.addEventListener('click', () => {
+        let target;
+        const url = new URL(window.location.href);
+        const processScoped = /\/quote-detail-|steps-diagram/.test(url.pathname)
+            || url.searchParams.has('processid') || url.searchParams.has('current_process_id');
+        if (processScoped) {
+            // First choice: the page lost its process but the session may be
+            // fine — re-enter via the quick-links trampoline: navigate (same
+            // tab; the trampoline rides sessionStorage) to the harvested
+            // signed About link, which re-sets the process, then bounce back
+            // to this page alias with its deep-link params restored.
+            const processId = CURRENT_PROCESS_ID
+                || url.searchParams.get('processid')
+                || url.searchParams.get('current_process_id');
+            const signedAbout = processId && signedAboutHref(processId);
+            if (signedAbout) {
+                const params = {};
+                url.searchParams.forEach((value, key) => {
+                    if (key !== 'session' && key !== 'cs') params[key] = value;
+                });
+                sessionStorage.setItem('tmProcessTrampoline', JSON.stringify({
+                    processId: String(processId),
+                    page: url.pathname.split('/').pop(),
+                    params,
+                    ts: Date.now()
+                }));
+                window.location.href = signedAbout;
+                return;
+            }
+            // No signed link for this process (or unknown process): a fresh
+            // APEX session has NO current process — reopening a process-scoped
+            // page in it yields ORA-01403, and signed (cs) links can't cross
+            // sessions. Land on the Redwood processes page instead: one
+            // drill-in re-sets the process and re-arms the quick links.
+            target = `${window.location.origin}${ORDS}processes`;
+        } else if (window.location.pathname.includes('/ords/')) {
+            url.searchParams.delete('session');
+            url.searchParams.delete('cs');
+            target = url.toString();
+        } else {
+            target = `${window.location.origin}/cpq/commerce/display_company_profile.jsp?_bm_trail_refresh_=true`;
+        }
+        window.open(target, '_blank');
+    });
+    sidebar.appendChild(sessionRefreshBtn);
+
     // Pinned favorites render as colored tabs stacked below the error-log tab.
     // The glyph is the link's first letter; the full path is in the tooltip.
     function pinTextColor(hex) {
@@ -1591,37 +1674,62 @@
         return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#1d2130' : '#fffefe';
     }
 
+    // Resolve a pin to something renderable, per kind. Returns null when the
+    // underlying link no longer exists; `element` means reuse a prebuilt
+    // anchor (process links carry signed-href / trampoline behavior).
+    function pinDescriptor(key, entry) {
+        if (entry.kind === 'config') {
+            const configEntry = CONFIG_INDEX.get(key.slice(4));
+            if (!configEntry) return null;
+            const { node, depth, family, line, path } = configEntry;
+            return {
+                href: getNodeUrl(node, depth, family, line),
+                text: node.name || node.var,
+                title: `Config › ${path || node.name || node.var}`,
+                newTab: true
+            };
+        }
+        if (entry.kind === 'process') {
+            const link = makeProcessLink(entry.text, entry.page, entry.processId);
+            if (link.tagName !== 'A') {
+                return { inactive: true, text: entry.text, title: `${entry.text} — visit the process once this session to activate` };
+            }
+            // Same-tab on purpose: the trampoline rides sessionStorage, which
+            // doesn't follow into a new tab.
+            return { element: link, text: entry.text, title: `Process › ${entry.text}`, newTab: false };
+        }
+        const item = ADMIN_ITEMS.get(key);
+        if (!item) return null;
+        return { href: adminHref(item.path), text: item.text, title: `${item.category} › ${item.text}`, newTab: true };
+    }
+
     function renderPinnedFavorites() {
         sidebar.querySelectorAll('.tm-fav-pin').forEach(el => el.remove());
-        const pinItems = Object.entries(favPins)
-            .map(([key, color]) => ({ color, item: ADMIN_ITEMS.get(key) }))
-            .filter(({ item }) => item);
-        // Single first letter normally; when two pins share one (Data Tables vs
-        // Diagnostic Logs), the colliding ones switch to two-letter initials.
-        const firstLetter = text => text.trim()[0]?.toUpperCase() || '•';
-        const initials = text => {
-            const words = text.trim().split(/\s+/);
+        // Multi-word names use the first two words' initials (Data Tables →
+        // DT); single-word names use their first letter.
+        const glyphFor = text => {
+            const words = String(text || '').trim().split(/\s+/).filter(Boolean);
             return words.length > 1
                 ? (words[0][0] + words[1][0]).toUpperCase()
-                : text.trim().slice(0, 2).toUpperCase() || '•';
+                : (words[0]?.[0] || '•').toUpperCase();
         };
-        const letterCounts = {};
-        pinItems.forEach(({ item }) => {
-            const letter = firstLetter(item.text);
-            letterCounts[letter] = (letterCounts[letter] || 0) + 1;
-        });
-        pinItems.forEach(({ color, item }) => {
-            const tab = document.createElement('a');
+        Object.entries(favPins).forEach(([key, entry]) => {
+            const descriptor = pinDescriptor(key, entry);
+            if (!descriptor) return;
+            const tab = descriptor.element || document.createElement('a');
             tab.className = 'tm-fav-pin';
-            tab.href = adminHref(item.path);
-            tab.target = '_blank';
-            tab.rel = 'noopener';
-            const glyph = letterCounts[firstLetter(item.text)] > 1 ? initials(item.text) : firstLetter(item.text);
+            if (descriptor.href) tab.href = descriptor.href;
+            if (descriptor.newTab) {
+                tab.target = '_blank';
+                tab.rel = 'noopener';
+            }
+            const glyph = glyphFor(descriptor.text);
             tab.textContent = glyph;
-            if (glyph.length > 1) tab.style.fontSize = '11px';
-            tab.title = `${item.category} › ${item.text}`;
-            tab.style.background = color;
-            tab.style.color = pinTextColor(color);
+            tab.dataset.glyphLen = String(glyph.length);
+            tab.title = descriptor.title;
+            tab.style.background = entry.color || DEFAULT_PIN_COLOR;
+            tab.style.color = pinTextColor(entry.color || DEFAULT_PIN_COLOR);
+            if (descriptor.inactive) tab.style.opacity = '0.45';
             sidebar.appendChild(tab);
         });
         positionErrorLogBtn();
@@ -1631,11 +1739,25 @@
         let top = toggleBtn.offsetTop + toggleBtn.offsetHeight + 6;
         errorLogBtn.style.top = `${top}px`;
         top += (errorLogBtn.offsetHeight || 32) + 4;
-        sidebar.querySelectorAll('.tm-fav-pin').forEach(tab => {
+        sessionRefreshBtn.style.top = `${top}px`;
+        top += (sessionRefreshBtn.offsetHeight || 32) + 4;
+        // Auto-scale: shrink pin tabs (32px → down to 18px) so the whole
+        // stack fits the viewport as the pin count grows.
+        const pins = [...sidebar.querySelectorAll('.tm-fav-pin')];
+        if (!pins.length) return;
+        const available = window.innerHeight - top - 10;
+        const size = Math.max(18, Math.min(32, Math.floor(available / pins.length) - 4));
+        pins.forEach(tab => {
+            tab.style.width = `${size}px`;
+            tab.style.height = `${size}px`;
+            tab.style.left = `-${size}px`;
+            const glyphLen = Number(tab.dataset.glyphLen || 1);
+            tab.style.fontSize = `${Math.round(size * (glyphLen > 1 ? 0.38 : 0.47))}px`;
             tab.style.top = `${top}px`;
-            top += (tab.offsetHeight || 32) + 4;
+            top += size + 4;
         });
     }
+    window.addEventListener('resize', positionErrorLogBtn);
     renderPinnedFavorites();
 
     const savedTop = parseInt(GM_getValue(TOGGLE_POS_KEY, ''), 10);

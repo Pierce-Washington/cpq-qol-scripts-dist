@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ General Improvements
 // @namespace    http://tampermonkey.net
-// @version      1.3
+// @version      1.4
 // @description  General CPQ quality of life tweaks
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -31,9 +31,11 @@
     if (window.self !== window.top) {
         setupMenuListTools();
         installViewFunctionContextStash();
+        installRuleAccessQueueProcessor();
         return;
     }
     installViewFunctionContextStash();
+    installRuleAccessQueueProcessor();
 
     const SITE_NAME = window.location.host.split('.')[0];
     const FAVICON_WINDOW = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -595,7 +597,29 @@
 
                     const label = makeVariableLabel(`[${fieldVarName.value}]`, 'commerce', `elementId_${fieldVarName.value}`);
                     label.style.padding = SETTINGS.variablePadding;
-                    attributeLabel[0].append(label);
+                    // Editable fields float the <label> inside the field's
+                    // bordered container — classic JET (.oj-text-field-container)
+                    // and the newer preact components (CSS-module classes like
+                    // LabelStyles_insideNonReadonly / textFieldContainerBase) —
+                    // so a chip appended to the label lands inside the input
+                    // box. Place it after the container (outside the border)
+                    // instead. Read-only fields keep the in-label placement.
+                    const labelEl = attributeLabel[0];
+                    const fieldContainer = labelEl.closest('.oj-text-field-container')
+                        || (/LabelStyles_insideNonReadonly/.test(labelEl.className)
+                            ? labelEl.closest('[class*="textFieldContainerBase"]') : null);
+                    if (fieldContainer) {
+                        label.style.display = 'inline-block';
+                        // Editable components (menus especially) open on
+                        // pointerdown/mousedown — stopping only the click isn't
+                        // enough, so swallow the press on the chip entirely.
+                        ['pointerdown', 'mousedown', 'touchstart', 'click'].forEach(type =>
+                            label.addEventListener(type, event => event.stopPropagation())
+                        );
+                        fieldContainer.insertAdjacentElement('afterend', label);
+                    } else {
+                        attributeLabel[0].append(label);
+                    }
                 }, 100);
                 return;
             }
@@ -726,7 +750,12 @@
                 pageWindow.clearInterval(gridRetryTimer);
                 gridRetryTimer = null;
             }
-            document.querySelectorAll(`[data-tm-variable-label="${kind}"]`).forEach(label => {
+            // Remove the labels AND every copy button of this kind — buttons
+            // are usually nested inside the label chip, but grid headers and
+            // legacy tables get standalone buttons.
+            document.querySelectorAll(
+                `[data-tm-variable-label="${kind}"], .tm-variable-copy[data-tm-variable-kind="${kind}"]`
+            ).forEach(label => {
                 const spacer = label.previousSibling;
                 if (spacer?.nodeType === pageWindow.Node.TEXT_NODE && spacer.textContent === '  ') spacer.remove();
                 label.remove();
@@ -1037,6 +1066,54 @@
         }
         registerMenu();
 
+        // The /cpq (legacy JSP) session authenticates the CPQ REST APIs that
+        // APEX dialogs call — and it expires independently of the APEX session,
+        // so an admin page can look healthy while its dialogs are doomed.
+        // Probe it cheaply with a 1-row errorLog request: redirect:"manual"
+        // means an expired session shows up as an opaque redirect (to SSO)
+        // instead of silently following into login HTML.
+        async function probeCpqSession() {
+            try {
+                const response = await fetch('/cpq/rest/v19/errorLog?limit=1', {
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    redirect: 'manual',
+                    headers: { Accept: 'application/json' }
+                });
+                if (response.type === 'opaqueredirect' || response.status === 401 || response.status === 403) return false;
+                return response.ok;
+            } catch {
+                return false;
+            }
+        }
+
+        GM_registerMenuCommand('Check CPQ REST session now', async () => {
+            const alive = await probeCpqSession();
+            console.info('[tm-session] manual probe:', alive ? 'CPQ REST session OK' : 'CPQ REST session EXPIRED');
+            if (alive) {
+                const toast = document.createElement('div');
+                toast.textContent = '✓ CPQ REST session is alive';
+                toast.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;'
+                    + 'padding:8px 16px;background:#2e7d32;color:#fff;border-radius:6px;font:14px system-ui,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.35);';
+                document.body.append(toast);
+                setTimeout(() => toast.remove(), 2500);
+            } else {
+                showBanner(true, 'CPQ REST session has expired — dialogs making REST calls will fail. Re-authenticate in a new tab, then retry here.');
+            }
+        });
+
+        // Prediction: when the guard is enabled, probe once on APEX admin pages
+        // shortly after load, so the banner appears BEFORE a dialog fails.
+        if (window.location.pathname.startsWith('/ords')) {
+            setTimeout(async () => {
+                if (!enabled) return;
+                if (!(await probeCpqSession())) {
+                    console.warn('[tm-session] predictive probe: CPQ REST session expired while this APEX page is alive');
+                    showBanner(true, 'Heads up: the CPQ REST session behind this page\'s dialogs has expired. Re-authenticate in a new tab before opening dialogs.');
+                }
+            }, 3000);
+        }
+
         // A same-origin request should never end up cross-origin — when it does,
         // it was an auth redirect (IDCS lives on its own host). Same-origin login
         // paths are a secondary signal.
@@ -1060,19 +1137,22 @@
             }
         }
 
-        function showBanner() {
-            if (!enabled || document.getElementById('tm-session-expired-banner') || !document.body) return;
+        function showBanner(force = false, message) {
+            if ((!enabled && !force) || document.getElementById('tm-session-expired-banner') || !document.body) return;
             const banner = document.createElement('div');
             banner.id = 'tm-session-expired-banner';
             banner.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;display:flex;gap:12px;align-items:center;justify-content:center;padding:10px 16px;background:#b00020;color:#fff;font:14px/1.4 system-ui,sans-serif;box-shadow:0 2px 6px rgba(0,0,0,.35);';
             const text = document.createElement('span');
-            text.textContent = 'CPQ session expired — requests are bouncing to login. Re-authenticate in a new tab, then retry your last action here; this page and any unsaved work stay untouched.';
+            text.textContent = message || 'CPQ session expired — requests are bouncing to login. Re-authenticate in a new tab, then retry your last action here; this page and any unsaved work stay untouched.';
             const buttonStyle = 'cursor:pointer;border:1px solid #fff;border-radius:4px;padding:4px 12px;font:inherit;background:#fff;color:#b00020;';
             const reauth = document.createElement('button');
             reauth.type = 'button';
             reauth.textContent = 'Re-authenticate in new tab';
             reauth.style.cssText = buttonStyle;
-            reauth.addEventListener('click', () => pageWindow.open(pageWindow.location.origin + '/', '_blank'));
+            // Target a /cpq page: it routes through SSO and restores the legacy
+            // JSP session that the CPQ REST APIs (dialog calls) authenticate
+            // against — the APEX session is separate and often still alive.
+            reauth.addEventListener('click', () => pageWindow.open(pageWindow.location.origin + '/cpq/commerce/display_company_profile.jsp?_bm_trail_refresh_=true', '_blank'));
             const dismiss = document.createElement('button');
             dismiss.type = 'button';
             dismiss.textContent = 'Dismiss';
@@ -1168,7 +1248,7 @@
         }
 
         function harvest() {
-            const links = document.querySelectorAll('a[href*="process_id="], a[href*="document_id="], a[href*="action_id="]');
+            const links = document.querySelectorAll('a[href*="process_id="], a[href*="document_id="], a[href*="action_id="], a[href*="p66_id="]');
             const stored = readCommerceVars();
             let changed = harvestApexItems(stored);
             changed = harvestGridRowData(stored) || changed;
@@ -1191,6 +1271,19 @@
                 if (index < 0) return;
                 const varName = row.cells?.[index]?.textContent.trim();
                 if (!varName) return;
+                // Commerce rule rows (transaction/-line Rules tab) link via
+                // createrule?p66_id=<ruleId>; store the rule type (Hiding /
+                // Constraint / Validation) alongside the var name.
+                const ruleId = /createrule\?[^"']*p66_id=(\d+)/.exec(link.href)?.[1];
+                if (ruleId) {
+                    const ruleType = row.querySelector('td[headers="RULE_TYPE"]')?.textContent.trim() || '';
+                    const key = `r:${ruleId}`;
+                    if (putVar(stored, 'r', ruleId, varName) || stored[key]?.rt !== ruleType) {
+                        stored[key] = { ...stored[key], v: varName, rt: ruleType, t: Date.now() };
+                        changed = true;
+                    }
+                    return;
+                }
                 // A row's link carries its ancestors' ids too (an action links
                 // with action_id + document_id + process_id) — key by the most
                 // specific id, which is what the row is "about".
@@ -1242,21 +1335,42 @@
         }
 
         document.addEventListener('click', event => {
-            const button = event.target.closest?.('button, a, [role="button"]');
+            // composedPath pierces shadow DOM (JET wraps some buttons), and the
+            // label can live on the title, text, aria-label, or data-otel-label.
+            const origin = event.composedPath?.()[0] ?? event.target;
+            const button = origin.closest?.('button, a, [role="button"], oj-button');
             if (!button) return;
-            if (!/view function/i.test(`${button.title || ''} ${button.textContent || ''}`)) return;
-            const pageNum = /^p(\d+)/i.exec(button.id)?.[1];
+            const label = `${button.title || ''} ${button.textContent || ''} `
+                + `${button.getAttribute?.('aria-label') || ''} ${button.dataset?.otelLabel || ''}`;
+            if (!/function/i.test(label)) return;
+            if (!/view function|define function|definefunction|definethenfunction/i.test(label.replace(/\s+/g, ' '))) {
+                // Near-miss: a control mentioning "function" that we didn't
+                // recognize — log it so new button variants are identifiable.
+                console.debug('[tm-vscode] unrecognized function control clicked', { id: button.id, label: label.trim().slice(0, 100) });
+                return;
+            }
+            const pageNum = /^p(\d+)/i.exec(button.id)?.[1]
+                || frameWindow.apex?.env?.APP_PAGE_ID;
             const varName = (pageNum && readItem(frameWindow, `P${pageNum}_VARIABLE_NAME`))
                 || itemBySuffix(frameWindow, 'VARIABLE_NAME');
             if (!varName) {
-                console.warn('[tm-vscode] View Function clicked but no variable name found',
+                console.warn('[tm-vscode] View/Define Function clicked but no variable name found',
                     { buttonId: button.id, pageNum, inFrame, appPageId: frameWindow.apex?.env?.APP_PAGE_ID });
                 return;
             }
-            const marker = `${button.id} ${button.className}`;
+            const marker = `${button.id} ${button.className} ${button.dataset.otelLabel || ''}`;
             const hook = /before/i.test(marker) ? 'beforeFormulas'
                 : /after/i.test(marker) ? 'afterFormulas'
-                    : /validat/i.test(marker) ? 'validation' : '';
+                    : /validat/i.test(marker) ? 'validation'
+                        : /thenfunction|action/i.test(marker) ? 'action'
+                            : /definefunction|condition/i.test(marker) ? 'condition' : '';
+            // Commerce rule editors (page 66) also expose the rule type
+            // (Hiding / Constraint / Validation). The item may hold a code, so
+            // prefer the checked radio's display text.
+            const ruleType = (pageNum && (
+                frameWindow.document.querySelector(`input[name="P${pageNum}_RULE_TYPE"]:checked`)?.dataset.display
+                || readItem(frameWindow, `P${pageNum}_RULE_TYPE`)
+            )) || '';
             // Process/document context lives on the hosting page, not the dialog
             let hostWindow = frameWindow;
             try {
@@ -1265,11 +1379,437 @@
             const processVar = itemBySuffix(hostWindow, 'CURRENT_PROCESS_VARIABLE_NAME')
                 || itemBySuffix(hostWindow, 'PROCESS_VARIABLE_NAME');
             const documentVar = itemBySuffix(hostWindow, 'VARIABLE_NAME');
-            const stash = { varName, hook, processVar, documentVar, ts: Date.now() };
+            const stash = { varName, hook, ruleType, processVar, documentVar, ts: Date.now() };
             localStorage.setItem('tmLegacyBmlPending', JSON.stringify(stash));
             console.info('[tm-vscode] View Function context stashed', { ...stash, inFrame });
         }, true);
     }
+
+    /***************************
+     * Rule access bulk add — commerce rule editors (createrule / edit rule,
+     * JET pages) only add affected attributes one at a time through a drawer
+     * dialog (APEX page 69 "Create Rule Access": P69_ATTRIBUTE text field over
+     * a #search-tree-container picker, P69_ACCESS_OPERATOR hidden/read-only
+     * radios, CREATE button). Workaround: queue a pasted list of variable
+     * names in localStorage; the parent clicks #addAccess, the processor
+     * inside the drawer iframe searches/selects the attribute, sets the
+     * operator, clicks CREATE, and the parent reopens the drawer until the
+     * queue drains.
+     ***************************/
+    // NOTE: these are function declarations with inline literals (no top-level
+    // consts) because the frame branch returns before top-level statements run,
+    // and the processor must work inside the drawer iframe.
+    function readRuleAccessQueue() {
+        try {
+            const queue = JSON.parse(localStorage.getItem('tmRuleAccessQueue') || 'null');
+            if (!queue?.names?.length || Date.now() - (queue.ts || 0) > 10 * 60 * 1000) return null;
+            return queue;
+        } catch {
+            return null;
+        }
+    }
+
+    function writeRuleAccessQueue(queue) {
+        if (queue?.names?.length) localStorage.setItem('tmRuleAccessQueue', JSON.stringify(queue));
+        else localStorage.removeItem('tmRuleAccessQueue');
+    }
+
+    // Runs in the drawer iframe (and harmlessly on top windows — it bails
+    // unless the page-69 items are present AND a queue is waiting).
+    function installRuleAccessQueueProcessor() {
+        const framePageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+        function waitFor(probe, timeout = 8000, every = 250) {
+            return new Promise((resolve, reject) => {
+                const startedAt = Date.now();
+                const timer = setInterval(() => {
+                    const result = probe();
+                    if (result) {
+                        clearInterval(timer);
+                        resolve(result);
+                    } else if (Date.now() - startedAt > timeout) {
+                        clearInterval(timer);
+                        reject(new Error('timed out'));
+                    }
+                }, every);
+            });
+        }
+
+        // In-dialog banner; optionally with a skip button (skipping cancels
+        // this dialog — the parent pump then continues with the next name).
+        function showDialogNotice(text, onSkip, skipLabel) {
+            document.getElementById('tm-rule-access-notice')?.remove();
+            const notice = document.createElement('div');
+            notice.id = 'tm-rule-access-notice';
+            notice.style.cssText = 'position:sticky;top:0;z-index:9999;padding:8px 12px;background:#b7791f;color:#fff;'
+                + 'font:13px/1.4 system-ui,sans-serif;border-radius:0 0 6px 6px;';
+            notice.textContent = text;
+            if (onSkip) {
+                const skip = document.createElement('button');
+                skip.type = 'button';
+                skip.textContent = skipLabel || 'Skip';
+                skip.style.cssText = 'margin-left:10px;padding:2px 10px;border:none;border-radius:4px;background:#fff;color:#b7791f;font:inherit;font-weight:600;cursor:pointer;';
+                skip.addEventListener('click', onSkip);
+                notice.append(skip);
+            }
+            document.body.prepend(notice);
+        }
+
+        function cancelDialog() {
+            document.querySelector('button[data-otel-label="CANCEL"]')?.click();
+        }
+
+        async function processNext() {
+            if (!document.getElementById('P69_ATTRIBUTE')) return;
+            const queue = readRuleAccessQueue();
+            if (!queue) return;
+            const name = queue.names[0];
+            const log = (...args) => console.info('[tm-rule-access]', ...args);
+            // Whatever happens below, consume the name so the queue can never
+            // loop on the same entry; manual fallback keeps this dialog open.
+            const consume = () => {
+                queue.names.shift();
+                writeRuleAccessQueue(queue);
+            };
+            // User-requested skip: consume the name and cancel this dialog —
+            // the parent reopens the drawer for the next name automatically.
+            let skipRequested = false;
+            const skipNow = () => {
+                consume();
+                console.info('[tm-rule-access] skipped', name, '— continuing with', readRuleAccessQueue()?.names?.[0] ?? '(done)');
+                cancelDialog();
+            };
+            showDialogNotice(`⇪ Bulk add: processing "${name}"… (${queue.names.length - 1} more after this)`,
+                () => { skipRequested = true; }, 'Skip this attribute');
+            try {
+                const input = document.getElementById('P69_ATTRIBUTE');
+                // Full pointer/focus sequence — the page wires popup/treeView
+                // setup to real interaction, not just .focus()
+                ['pointerdown', 'mousedown', 'mouseup', 'click'].forEach(type =>
+                    input.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true })));
+                input.focus();
+                input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+                input.value = name;
+                ['keydown', 'input', 'keyup'].forEach(type => input.dispatchEvent(
+                    type === 'input' ? new Event('input', { bubbles: true }) : new KeyboardEvent(type, { bubbles: true, key: name.slice(-1) })
+                ));
+                // Also drive APEX's own plumbing in case the page listens there
+                try { framePageWindow.apex?.item?.('P69_ATTRIBUTE')?.setValue?.(name, null, true); } catch { /* best effort */ }
+                try { framePageWindow.apex?.jQuery?.('#P69_ATTRIBUTE').trigger('keyup'); } catch { /* best effort */ }
+                // The page filters on Enter, but its handler needs the lazy
+                // treeView widget ("cannot call methods on treeView prior to
+                // initialization") — so press Enter repeatedly until results
+                // appear instead of once up front.
+                const pressEnter = () => ['keydown', 'keypress', 'keyup'].forEach(type => {
+                    const enter = new KeyboardEvent(type, { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter' });
+                    Object.defineProperty(enter, 'keyCode', { get: () => 13 });
+                    Object.defineProperty(enter, 'which', { get: () => 13 });
+                    input.dispatchEvent(enter);
+                });
+                log('searching for', name);
+                // Results render in the #cmRuleTreeContainer popup ("Hierarchy
+                // Tree Container", an APEX treeView) — NOT in
+                // #search-tree-container, which only holds the clear button.
+                // Tree labels may wrap icons/spans, so match on any element
+                // whose text contains the name; array children share the array's
+                // suffix, so several nodes can match — only auto-click when the
+                // choice is unambiguous (an exact-text node, or a single match).
+                // IMPORTANT: the tree displays attribute *display names*, not
+                // variable names — the var name can't be matched against node
+                // text. The page's own filter (driven by the var name we typed)
+                // does the identification; we just read what's left: the leaf
+                // nodes of the filtered tree. Exactly one leaf → that's the
+                // attribute. Several (arrays share the search term) → ask the
+                // user. A title attribute carrying the var name is used as a
+                // tiebreaker when present.
+                const getLeaves = () => {
+                    // Verified markup: #cmRuleTreeContainer > #cmRuleTree >
+                    // #cmRuleTree_tree.a-TreeView with li.a-TreeView-node rows;
+                    // leaves are explicitly li.a-TreeView-node--leaf. NOTE:
+                    // role=treeitem sits on the label SPAN inside every node
+                    // (folders and leaves alike), so it must not be used to
+                    // disqualify leaves. Folder ancestors (Transaction Line >
+                    // Attributes) are non-leaf nodes and don't count.
+                    const roots = ['#cmRuleTreeContainer', '#cmRuleTree', '#search-tree-container']
+                        .map(selector => document.querySelector(selector)).filter(Boolean);
+                    roots.push(...document.querySelectorAll('.a-TreeView'));
+                    for (const root of roots) {
+                        let leaves = [...root.querySelectorAll('li.a-TreeView-node--leaf')];
+                        if (!leaves.length) {
+                            leaves = [...root.querySelectorAll('li')].filter(item => !item.querySelector('li'));
+                        }
+                        if (leaves.length) return leaves;
+                    }
+                    return [];
+                };
+                const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+                // Press Enter on EVERY tick (a press can be eaten while the
+                // treeView initializes, leaving the full unfiltered hierarchy
+                // rendered — which must not be mistaken for ambiguity). Accept
+                // the leaf set only when its signature (count + texts) is
+                // identical across two consecutive ticks, i.e. stable across a
+                // fresh Enter — proof the filter is applied and idempotent.
+                let leaves = [];
+                let previousSignature = '';
+                let stableTicks = 0;
+                const deadline = Date.now() + 15000;
+                while (Date.now() < deadline) {
+                    pressEnter();
+                    await sleep(700);
+                    if (skipRequested) {
+                        skipNow();
+                        return;
+                    }
+                    const current = getLeaves();
+                    const signature = `${current.length}|${current.map(leaf => leaf.textContent.trim()).join('¦').slice(0, 400)}`;
+                    if (current.length && signature === previousSignature && ++stableTicks >= 2) {
+                        leaves = current;
+                        break;
+                    }
+                    if (signature !== previousSignature) stableTicks = 0;
+                    previousSignature = signature;
+                }
+                if (!leaves.length) {
+                    const container = document.getElementById('search-tree-container') || document.getElementById('cmRuleTreeContainer');
+                    console.warn('[tm-rule-access] filtered tree never rendered for', name, {
+                        containerId: container?.id ?? '(none)',
+                        childCount: container?.querySelectorAll('*').length ?? 0,
+                        sample: container?.innerHTML.slice(0, 800) ?? '(none)'
+                    });
+                    consume();
+                    showDialogNotice(`⇪ Bulk add: no match found for "${name}" — add it manually (or Cancel), then the next attribute continues automatically.`);
+                    return;
+                }
+                const lower = name.toLowerCase();
+                const titled = leaves.find(leaf => [leaf, ...leaf.querySelectorAll('[title]')]
+                    .some(el => (el.getAttribute?.('title') || '').toLowerCase() === lower));
+                const pick = titled || (leaves.length === 1 ? leaves[0] : null);
+                if (!pick) {
+                    consume();
+                    // A big leaf set means the filter never applied at all —
+                    // different instruction than a genuine multi-match. The
+                    // name is already consumed, so skipping just cancels.
+                    if (leaves.length > 12) {
+                        showDialogNotice(`⇪ Bulk add: the filter did not apply for "${name}" — press Enter in the search field, pick the attribute, then Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)');
+                        log('filter never applied for', name, `(${leaves.length} leaves rendered)`);
+                    } else {
+                        showDialogNotice(`⇪ Bulk add: ${leaves.length} matches for "${name}" — click the correct one and press Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)');
+                        log('ambiguous leaves for', name, leaves.map(leaf => leaf.textContent.trim().slice(0, 60)).slice(0, 12));
+                    }
+                    return;
+                }
+                if (skipRequested) {
+                    skipNow();
+                    return;
+                }
+                const node = pick.querySelector('.a-TreeView-content, .a-TreeView-label, a, span') || pick;
+                ['mousedown', 'mouseup', 'click'].forEach(type =>
+                    node.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true })));
+                log('selected node:', node.textContent.trim());
+                // Radios carry data-display "Hide" / "Read-Only" (values 15/21)
+                const wantOperator = queue.operator === 'readonly' ? /read/i : /^hide/i;
+                const radios = [...document.querySelectorAll('input[name="P69_ACCESS_OPERATOR"], input[id^="P69_ACCESS_OPERATOR_"]')];
+                const radio = radios.find(candidate => wantOperator.test(candidate.dataset.display || '')
+                    || wantOperator.test(document.querySelector(`label[for="${candidate.id}"]`)?.textContent || ''));
+                if (radio && !radio.checked) radio.click();
+                consume();
+                await new Promise(resolve => setTimeout(resolve, 400));
+                if (skipRequested) {
+                    console.info('[tm-rule-access] skipped', name, 'before Create');
+                    cancelDialog();
+                    return;
+                }
+                const createButton = await waitFor(() => document.querySelector('button[data-otel-label="CREATE"]'), 3000);
+                createButton.click();
+                log(`created access for ${name}; ${queue.names.length} remaining`);
+            } catch (error) {
+                console.warn(`[tm-rule-access] automation stopped on "${name}": ${error.message}.`,
+                    'Finish this one manually — remaining queue:', readRuleAccessQueue()?.names);
+            }
+        }
+
+        // JET needs a beat to initialize the drawer contents
+        const start = () => setTimeout(processNext, 900);
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+        else start();
+    }
+
+    // Parent side: "⇪ Add from list" next to the rule editor's Add Access
+    // button. Stores the queue and keeps reopening the drawer until done.
+    (function setupRuleAccessBulkAdd() {
+        let pumpTimer = null;
+        let lastOpenClick = 0;
+        let statusEl = null;
+
+        function drawerOpen() {
+            return [...document.querySelectorAll('iframe')].some(frame => {
+                try { return frame.contentWindow.location.pathname.includes('edit-rule-condition'); } catch { return false; }
+            });
+        }
+
+        function clickAddAccess() {
+            lastOpenClick = Date.now();
+            (document.querySelector('#addAccess button') || document.getElementById('addAccess'))?.click();
+        }
+
+        function setStatus(text) {
+            if (!statusEl) return;
+            statusEl.textContent = text;
+            statusEl.style.display = text ? 'block' : 'none';
+        }
+
+        function stopPump(message) {
+            if (pumpTimer) clearInterval(pumpTimer);
+            pumpTimer = null;
+            setStatus(message || '');
+        }
+
+        function startPump() {
+            stopPump();
+            pumpTimer = setInterval(() => {
+                const queue = readRuleAccessQueue();
+                if (!queue) {
+                    stopPump('Bulk add finished — review the cards, then save the rule.');
+                    return;
+                }
+                setStatus(`Adding attributes… ${queue.names.length} remaining (next: ${queue.names[0]})`);
+                // Only (re)open when the drawer is closed, with a cooldown so a
+                // slow-opening drawer isn't double-clicked.
+                if (!drawerOpen() && Date.now() - lastOpenClick > 4000) clickAddAccess();
+            }, 1000);
+        }
+
+        function buildPanel(anchor) {
+            const panel = document.createElement('div');
+            panel.id = 'tm-bulk-access-panel';
+            panel.style.cssText = 'position:fixed;top:80px;right:20px;z-index:2147483646;width:300px;padding:12px;'
+                + 'background:#282e3c;color:#e2e4ee;border:1px solid #505c7c;border-radius:8px;'
+                + 'box-shadow:0 4px 18px rgba(0,0,0,.45);font:13px/1.4 system-ui,sans-serif;display:none;';
+            panel.innerHTML = `
+                <button type="button" data-act="close" title="Close and stop" style="position:absolute;top:6px;right:8px;background:none;border:none;color:#8a93ab;font-size:15px;cursor:pointer">✕</button>
+                <b>Bulk add rule attributes</b>
+                <p style="margin:6px 0;color:#8a93ab">One variable name per line. Each is added through the page's own dialog.</p>
+                <textarea rows="7" style="width:100%;box-sizing:border-box;background:#242424;color:#e2e4ee;border:1px solid #505c7c;border-radius:6px;font:12px/1.4 ui-monospace,monospace"></textarea>
+                <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+                    <select style="background:#242424;color:#e2e4ee;border:1px solid #505c7c;border-radius:6px;padding:3px 6px">
+                        <option value="hidden">hidden</option>
+                        <option value="readonly">read-only</option>
+                    </select>
+                    <button type="button" data-act="start" style="background:#8b95d6;color:#1d2130;border:none;border-radius:6px;padding:4px 12px;font-weight:600;cursor:pointer">Start</button>
+                    <button type="button" data-act="stop" style="background:none;color:#e2e4ee;border:1px solid #505c7c;border-radius:6px;padding:4px 10px;cursor:pointer">Stop</button>
+                </div>
+                <div data-role="status" style="margin-top:8px;color:#8fc9a3;display:none"></div>`;
+            statusEl = panel.querySelector('[data-role="status"]');
+            panel.querySelector('[data-act="start"]').addEventListener('click', () => {
+                const names = panel.querySelector('textarea').value.split('\n').map(line => line.trim()).filter(Boolean);
+                if (!names.length) return;
+                writeRuleAccessQueue({ names, operator: panel.querySelector('select').value, ts: Date.now() });
+                startPump();
+                clickAddAccess();
+            });
+            panel.querySelector('[data-act="stop"]').addEventListener('click', () => {
+                writeRuleAccessQueue(null);
+                stopPump('Stopped — queue cleared.');
+            });
+            // Closing the panel also stops any in-flight import
+            panel.querySelector('[data-act="close"]').addEventListener('click', () => {
+                writeRuleAccessQueue(null);
+                stopPump('');
+                panel.style.display = 'none';
+            });
+            document.body.append(panel);
+            return panel;
+        }
+
+        function ensureButton() {
+            const addAccess = document.getElementById('addAccess');
+            if (!addAccess || document.getElementById('tm-bulk-access')) return;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.id = 'tm-bulk-access';
+            button.textContent = '⇪ Add from list';
+            button.style.cssText = 'margin-left:8px;padding:4px 10px;background:#8b95d6;color:#1d2130;border:none;border-radius:6px;font-weight:600;cursor:pointer;vertical-align:middle;';
+            const panel = buildPanel(addAccess);
+            button.addEventListener('click', () => {
+                panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+            });
+            addAccess.after(button);
+        }
+
+        const observer = new MutationObserver(ensureButton);
+        const start = () => {
+            observer.observe(document.body, { childList: true, subtree: true });
+            ensureButton();
+        };
+        if (document.body) start();
+        else document.addEventListener('DOMContentLoaded', start, { once: true });
+    })();
+
+    /***************************
+     * Section attribute copy — commerce layout sections are oj-collapsible
+     * elements whose fields carry data-field-name (the CPQ variable name).
+     * Add a ⎘ chip to each section header that copies the section's variable
+     * names as a newline-separated list — the exact format the rule editor's
+     * "Add from list" bulk add consumes. Only attributes currently rendered
+     * in the DOM are captured (expand the section first if it loads lazily).
+     ***************************/
+    (function setupCollapsibleAttributeCopy() {
+
+        // Form fields carry data-field-name; on-screen array sets render as a
+        // plain table whose columns carry data-field (th[data-field=
+        // requestedDate_eTORoutingArray_l_c], plus pseudo columns like
+        // __select), and the array set's own var name is the suffix of its
+        // container id (cx-cpq-array-sets-table-<var>).
+        function sectionVarNames(collapsible) {
+            const names = [];
+            collapsible.querySelectorAll('[data-field-name], [id^="cx-cpq-array-sets-table-"], th[data-field]').forEach(el => {
+                if (el.hasAttribute('data-field-name')) names.push(el.getAttribute('data-field-name'));
+                else if (el.id?.startsWith('cx-cpq-array-sets-table-')) names.push(el.id.slice('cx-cpq-array-sets-table-'.length));
+                else names.push(el.getAttribute('data-field'));
+            });
+            // Pseudo columns (__select etc.) start with underscores — require a
+            // leading letter, which every real CPQ variable name has.
+            return [...new Set(names.filter(name => name && /^[a-zA-Z][a-zA-Z0-9_]*$/.test(name)))];
+        }
+
+        function ensureCopyChips() {
+            document.querySelectorAll('oj-collapsible').forEach(collapsible => {
+                if (collapsible.querySelector('.tm-section-attr-copy')) return;
+                const header = collapsible.querySelector('[slot="header"], .oj-collapsible-header');
+                // Put the chip right after the section title, not at the end of
+                // the full-width header flex bar (which lands it far right).
+                const title = header?.querySelector('h1, h2, h3, h4, .oj-typography-subheading-xs') || header;
+                if (!title || !sectionVarNames(collapsible).length) return;
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'tm-section-attr-copy';
+                button.textContent = '⎘';
+                button.title = 'Copy this section\'s attribute variable names (one per line)';
+                button.style.cssText = 'margin-left:8px;padding:0 6px;background:rgba(139,149,214,0.15);'
+                    + 'border:1px solid #8b95d6;border-radius:4px;color:#5b68c0;font-size:13px;font-weight:700;'
+                    + 'line-height:1.4;cursor:pointer;vertical-align:middle;';
+                button.addEventListener('click', event => {
+                    // Don't toggle the collapsible
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const names = sectionVarNames(collapsible);
+                    GM_setClipboard(names.join('\n'), 'text');
+                    const original = button.textContent;
+                    button.textContent = `✓ ${names.length}`;
+                    setTimeout(() => { button.textContent = original; }, 1200);
+                });
+                title.append(button);
+            });
+        }
+
+        const observer = new MutationObserver(ensureCopyChips);
+        const start = () => {
+            observer.observe(document.body, { childList: true, subtree: true });
+            ensureCopyChips();
+        };
+        if (document.body) start();
+        else document.addEventListener('DOMContentLoaded', start, { once: true });
+    })();
 
     /***************************
      * Rule variable-name harvest — the rule editor page doesn't expose the
@@ -1474,26 +2014,40 @@
             .tm-varcopy:hover { color: #5b68c0; }
         `);
 
+        function makeCopyButton(varName) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'tm-varcopy';
+            button.textContent = '⎘';
+            button.title = `Copy ${varName}`;
+            button.addEventListener('click', event => {
+                event.stopPropagation();
+                GM_setClipboard(varName);
+                button.textContent = '✓';
+                setTimeout(() => { button.textContent = '⎘'; }, 1200);
+            });
+            return button;
+        }
+
         function ensureCopyButtons() {
             document.querySelectorAll('td.rw-Report-cell[headers*="VARIABLE_NAME"]').forEach(cell => {
                 if (cell.querySelector('.tm-varcopy')) return;
                 const varName = (cell.querySelector('.variable-column')?.title ||
                     cell.textContent).trim();
                 if (!varName) return;
-                const button = document.createElement('button');
-                button.type = 'button';
-                button.className = 'tm-varcopy';
-                button.textContent = '⎘';
-                button.title = `Copy ${varName}`;
-                button.addEventListener('click', event => {
-                    event.stopPropagation();
-                    GM_setClipboard(varName);
-                    button.textContent = '✓';
-                    setTimeout(() => { button.textContent = '⎘'; }, 1200);
-                });
                 // Lead the cell with the button: the cell clips overflow, so a
                 // trailing button would be the first thing cut off.
-                cell.prepend(button);
+                cell.prepend(makeCopyButton(varName));
+            });
+            // On-screen array set columns: th[data-field=<col>_<arrayVar>]
+            // (skip pseudo columns like __select, which start with underscores)
+            document.querySelectorAll('[id^="cx-cpq-array-sets-table-"] th[data-field]').forEach(th => {
+                if (th.querySelector('.tm-varcopy')) return;
+                const varName = th.getAttribute('data-field');
+                if (!varName || !/^[a-zA-Z]/.test(varName)) return;
+                const button = makeCopyButton(varName);
+                button.style.opacity = '0.65';
+                (th.querySelector('.dtg-header') || th).prepend(button);
             });
         }
 

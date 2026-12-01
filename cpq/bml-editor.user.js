@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BML Editor Copy/Paste
 // @namespace    http://tampermonkey.net
-// @version      1.2
+// @version      1.3
 // @description  Improvements for BML Editor Pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/*/bml/bml-edit?*
@@ -1269,7 +1269,11 @@
                 const documentVar = getLegacyCommerceVar('d', getLegacyPageId('document_id'))
                     || legacyPendingContext?.documentVar;
                 if (processVar) {
-                    return ['commerce', processVar, documentVar && `Document/${documentVar}`]
+                    // Commerce rule scripts nest under Rules/<Hiding|Constraint|
+                    // Validation> (rule type from the View Function stash).
+                    const ruleFolder = legacyPendingContext?.ruleType
+                        ? `Rules/${legacyPendingContext.ruleType.replace(/\W+/g, '')}` : '';
+                    return ['commerce', processVar, documentVar && `Document/${documentVar}`, ruleFolder]
                         .filter(Boolean).join('/');
                 }
                 console.warn('[tm-vscode] process_id not in tmCommerceVars yet — open the commerce process admin pages once to harvest variable names; filing under commerce/_legacy.');
@@ -1344,7 +1348,9 @@
         const hook = /before\s+formulas/i.test(title) ? '_beforeFormulas'
             : /after\s+formulas/i.test(title) ? '_afterFormulas'
                 : /validat/i.test(title) ? '_validation'
-                    : legacyPendingContext?.hook ? `_${legacyPendingContext.hook}` : '';
+                    : /condition/i.test(title) ? '_condition'
+                        : /action/i.test(title) ? '_action'
+                            : legacyPendingContext?.hook ? `_${legacyPendingContext.hook}` : '';
         return actionVar + hook;
     }
 
