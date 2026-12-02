@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ Admin Quick Links
 // @namespace    http://tampermonkey.net
-// @version      1.6
+// @version      1.7
 // @description  Provides quick access to known configuration pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -18,6 +18,17 @@
 // ==/UserScript==
 (function () {
     'use strict';
+
+    // CPQ areas only: Fusion-embedded hosts also serve non-CPQ apps under
+    // /fscmUI (e.g. product-management landing pages) — skip those. See the
+    // matching gate in general.user.js for the reasoning.
+    if (window.location.pathname.startsWith('/fscmUI/') && !window.location.pathname.includes('/cx-cpq/')) return;
+
+    // Feature toggle (managed from general.user.js "CPQ feature toggles"
+    // dialog; shared localStorage store, per site; checked at init only).
+    try {
+        if (JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')['quick-links'] === false) return;
+    } catch { /* unreadable store = enabled */ }
 
     // 1. Build the necessary data from what's available on the page (mostly APEX).
 
@@ -56,9 +67,9 @@
     // clicking page's session instead yields ORA-01403 / a fresh re-auth).
     (function handleProcessTrampoline() {
         let pending;
-        try { pending = JSON.parse(sessionStorage.getItem('tmProcessTrampoline') || 'null'); } catch { return; }
+        try { pending = JSON.parse(localStorage.getItem('tmProcessTrampoline') || 'null'); } catch { return; }
         if (!pending) return;
-        sessionStorage.removeItem('tmProcessTrampoline');
+        localStorage.removeItem('tmProcessTrampoline');
         if (!pending.page || !/^[a-z0-9-]+$/.test(pending.page) || Date.now() - (pending.ts || 0) > 30000) return;
         const here = new URL(window.location.href);
         if (!here.pathname.endsWith('/quote-detail-about')) return;
@@ -607,6 +618,13 @@
         <button id="tm-sidebar-toggle">◀</button>
         <div class="tm-sidebar-header">Quick Links</div>
         <div class="tm-sidebar-content">
+            <section class="tm-section" data-section="pins">
+                <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Pinned</button>
+                <div class="tm-section-body">
+                    <div class="tm-empty-message">Nothing pinned yet — use 📌 on any link.</div>
+                    <ul id="tm-pinned-list" class="tm-tree"></ul>
+                </div>
+            </section>
             <section class="tm-section" data-section="admin">
                 <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Admin</button>
                 <div class="tm-section-body">
@@ -854,7 +872,7 @@
                 a.title = `Selects the process, then opens ${text}`;
                 a.addEventListener('click', () => {
                     try {
-                        sessionStorage.setItem('tmProcessTrampoline', JSON.stringify({
+                        localStorage.setItem('tmProcessTrampoline', JSON.stringify({
                             processId: pid, page, ts: Date.now()
                         }));
                     } catch { /* best effort; falls back to landing on About */ }
@@ -1058,6 +1076,11 @@
     const CUSTOM_KEY = `customLinks_${SITE_NAME}`;
     let customLinks = JSON.parse(GM_getValue(CUSTOM_KEY, '[]'));
     let adminFavorites = JSON.parse(GM_getValue(FAV_KEY, '[]'));
+    // Display-name overrides for standard links: the link's key (and thus
+    // favorites/pins) keeps the ORIGINAL name; only what's shown changes.
+    const LINK_RENAME_KEY = `linkRenames_${SITE_NAME}`;
+    let linkRenames = JSON.parse(GM_getValue(LINK_RENAME_KEY, '{}'));
+    const displayText = (key, fallback) => linkRenames[key] || fallback;
     const expandedGroups = new Set();
     const customForm = sidebar.querySelector('#tm-custom-form');
 
@@ -1132,6 +1155,61 @@
         renderAdminLinks();
     }
 
+    // Standard links keep their identity; only the shown name changes.
+    function renameStandardLink(key, originalText) {
+        const value = prompt(`Display name for "${originalText}" (leave as original to reset):`,
+            linkRenames[key] || originalText);
+        if (value === null) return;
+        const trimmed = value.trim();
+        if (!trimmed || trimmed === originalText) delete linkRenames[key];
+        else linkRenames[key] = trimmed;
+        GM_setValue(LINK_RENAME_KEY, JSON.stringify(linkRenames));
+        renderAdminLinks();
+        renderPinnedFavorites();
+    }
+
+    // Custom links are edited in place (name and/or URL); a rename changes the
+    // link's key, so favorites and pins are remapped to follow it.
+    function editCustomLink(text) {
+        const link = customLinks.find(candidate => candidate.text === text);
+        if (!link) return;
+        const newName = prompt('Link name:', link.text);
+        if (newName === null) return;
+        const newUrl = prompt('URL on this site:', link.path);
+        if (newUrl === null) return;
+        const trimmedName = newName.trim() || link.text;
+        let path;
+        try {
+            path = customPath(newUrl.trim() || link.path);
+        } catch (validationError) {
+            alert(validationError.message);
+            return;
+        }
+        if (trimmedName.toLowerCase() !== link.text.toLowerCase()
+            && customLinks.some(candidate => candidate !== link && candidate.text.toLowerCase() === trimmedName.toLowerCase())) {
+            alert('Enter a unique link name.');
+            return;
+        }
+        const oldKey = linkKey(CUSTOM_GROUP, link.text);
+        const newKey = linkKey(CUSTOM_GROUP, trimmedName);
+        link.text = trimmedName;
+        link.path = path;
+        GM_setValue(CUSTOM_KEY, JSON.stringify(customLinks));
+        ADMIN_ITEMS.delete(oldKey);
+        ADMIN_ITEMS.set(newKey, { category: CUSTOM_GROUP, text: trimmedName, path });
+        if (oldKey !== newKey) {
+            adminFavorites = adminFavorites.map(key => (key === oldKey ? newKey : key));
+            GM_setValue(FAV_KEY, JSON.stringify(adminFavorites));
+            if (favPins[oldKey]) {
+                favPins[newKey] = favPins[oldKey];
+                delete favPins[oldKey];
+                savePins();
+            }
+        }
+        renderAdminLinks();
+        renderPinnedFavorites();
+    }
+
     function toggleFavorite(key) {
         const removing = adminFavorites.includes(key);
         adminFavorites = removing
@@ -1146,9 +1224,53 @@
         renderAdminLinks();
     }
 
+    // Auto-color for new pins: read the hues already in use, find the widest
+    // gap on the hue wheel, and take its midpoint — so a new pin always lands
+    // in the least-occupied part of the spectrum (inferred, not predefined).
+    function hueOfHex(hex) {
+        const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        if (max === min) return null; // grayscale carries no hue
+        const d = max - min;
+        let hue;
+        if (max === r) hue = ((g - b) / d) % 6;
+        else if (max === g) hue = (b - r) / d + 2;
+        else hue = (r - g) / d + 4;
+        return (hue * 60 + 360) % 360;
+    }
+
+    function hslToHex(h, s, l) {
+        const f = n => {
+            const k = (n + h / 30) % 12;
+            const c = l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+            return Math.round(c * 255).toString(16).padStart(2, '0');
+        };
+        return `#${f(0)}${f(8)}${f(4)}`;
+    }
+
+    function nextPinColor() {
+        const hues = Object.values(favPins)
+            .map(entry => hueOfHex(entry.color || DEFAULT_PIN_COLOR))
+            .filter(hue => hue !== null)
+            .sort((a, b) => a - b);
+        if (!hues.length) return DEFAULT_PIN_COLOR;
+        let bestStart = hues[hues.length - 1];
+        let bestGap = hues[0] + 360 - bestStart; // wrap-around gap
+        for (let i = 1; i < hues.length; i++) {
+            const gap = hues[i] - hues[i - 1];
+            if (gap > bestGap) {
+                bestGap = gap;
+                bestStart = hues[i - 1];
+            }
+        }
+        // Saturation/lightness in the same range as the existing palette
+        return hslToHex((bestStart + bestGap / 2) % 360, 0.48, 0.62);
+    }
+
     function togglePin(key, entry) {
         if (key in favPins) delete favPins[key];
-        else favPins[key] = { color: DEFAULT_PIN_COLOR, kind: 'admin', ...entry };
+        else favPins[key] = { color: nextPinColor(), kind: 'admin', ...entry };
         savePins();
         renderPinnedFavorites();
         renderAdminLinks();
@@ -1217,14 +1339,16 @@
             const key = linkKey(category, text);
             const li = document.createElement('li');
             li.dataset.depth = 3;
-            li.dataset.search = `${text} ${category}`.toLowerCase();
+            const shown = category === CUSTOM_GROUP ? text : displayText(key, text);
+            li.dataset.search = `${text} ${shown} ${category}`.toLowerCase();
 
             const linkRow = document.createElement('div');
             linkRow.className = 'tm-tree-row';
             const a = document.createElement('a');
             a.href = adminHref(path);
-            a.textContent = text;
-            a.title = isFavorites ? `${category} › ${text}` : text;
+            a.textContent = shown;
+            a.title = (isFavorites ? `${category} › ${shown}` : shown)
+                + (shown !== text ? ` (originally "${text}")` : '');
             if (isCurrentPath(path)) a.classList.add('tm-current');
 
             const fav = document.createElement('button');
@@ -1235,7 +1359,16 @@
             fav.title = isFavorites ? 'Remove from favorites' : 'Add to favorites';
             fav.addEventListener('click', () => toggleFavorite(key));
 
-            linkRow.append(a, fav);
+            const edit = document.createElement('button');
+            edit.type = 'button';
+            edit.className = 'tm-fav-btn tm-edit-btn';
+            edit.textContent = '✎';
+            edit.title = category === CUSTOM_GROUP ? 'Edit link name / URL' : 'Rename link';
+            edit.addEventListener('click', () => (category === CUSTOM_GROUP
+                ? editCustomLink(text)
+                : renameStandardLink(key, text)));
+
+            linkRow.append(a, fav, edit);
             if (isFavorites) linkRow.append(makePinControls(key, { kind: 'admin' }));
             if (category === CUSTOM_GROUP) {
                 const remove = document.createElement('button');
@@ -1641,7 +1774,7 @@
                 url.searchParams.forEach((value, key) => {
                     if (key !== 'session' && key !== 'cs') params[key] = value;
                 });
-                sessionStorage.setItem('tmProcessTrampoline', JSON.stringify({
+                localStorage.setItem('tmProcessTrampoline', JSON.stringify({
                     processId: String(processId),
                     page: url.pathname.split('/').pop(),
                     params,
@@ -1694,28 +1827,42 @@
             if (link.tagName !== 'A') {
                 return { inactive: true, text: entry.text, title: `${entry.text} — visit the process once this session to activate` };
             }
-            // Same-tab on purpose: the trampoline rides sessionStorage, which
-            // doesn't follow into a new tab.
-            return { element: link, text: entry.text, title: `Process › ${entry.text}`, newTab: false };
+            // New tab is fine: the trampoline pending-state rides localStorage
+            // (shared across tabs), so the About hop completes in the new tab.
+            return { element: link, text: entry.text, title: `Process › ${entry.text}`, newTab: true };
         }
         const item = ADMIN_ITEMS.get(key);
         if (!item) return null;
-        return { href: adminHref(item.path), text: item.text, title: `${item.category} › ${item.text}`, newTab: true };
+        const shown = item.category === CUSTOM_GROUP ? item.text : displayText(key, item.text);
+        return { href: adminHref(item.path), text: shown, title: `${item.category} › ${shown}`, newTab: true };
+    }
+
+    // Optional per-pin display name: drives the tab glyph/tooltip (and the
+    // Pinned section) without touching the underlying link.
+    function setPinLabel(key, label) {
+        if (!favPins[key]) return;
+        if (label) favPins[key].label = label;
+        else delete favPins[key].label;
+        savePins();
+        renderPinnedFavorites();
+    }
+
+    // Multi-word names use the first two words' initials (Data Tables → DT);
+    // single-word names use their first letter.
+    function pinGlyphFor(text) {
+        const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+        return words.length > 1
+            ? (words[0][0] + words[1][0]).toUpperCase()
+            : (words[0]?.[0] || '•').toUpperCase();
     }
 
     function renderPinnedFavorites() {
         sidebar.querySelectorAll('.tm-fav-pin').forEach(el => el.remove());
-        // Multi-word names use the first two words' initials (Data Tables →
-        // DT); single-word names use their first letter.
-        const glyphFor = text => {
-            const words = String(text || '').trim().split(/\s+/).filter(Boolean);
-            return words.length > 1
-                ? (words[0][0] + words[1][0]).toUpperCase()
-                : (words[0]?.[0] || '•').toUpperCase();
-        };
-        Object.entries(favPins).forEach(([key, entry]) => {
-            const descriptor = pinDescriptor(key, entry);
-            if (!descriptor) return;
+        const resolved = Object.entries(favPins)
+            .map(([key, entry]) => ({ key, entry, descriptor: pinDescriptor(key, entry) }))
+            .filter(({ descriptor }) => descriptor);
+        resolved.forEach(({ entry, descriptor }) => {
+            const shownText = entry.label || descriptor.text;
             const tab = descriptor.element || document.createElement('a');
             tab.className = 'tm-fav-pin';
             if (descriptor.href) tab.href = descriptor.href;
@@ -1723,16 +1870,91 @@
                 tab.target = '_blank';
                 tab.rel = 'noopener';
             }
-            const glyph = glyphFor(descriptor.text);
+            const glyph = pinGlyphFor(shownText);
             tab.textContent = glyph;
             tab.dataset.glyphLen = String(glyph.length);
-            tab.title = descriptor.title;
+            tab.title = descriptor.title + (entry.label ? ` — shown as "${entry.label}"` : '');
             tab.style.background = entry.color || DEFAULT_PIN_COLOR;
             tab.style.color = pinTextColor(entry.color || DEFAULT_PIN_COLOR);
             if (descriptor.inactive) tab.style.opacity = '0.45';
             sidebar.appendChild(tab);
         });
+        renderPinnedList(resolved);
         positionErrorLogBtn();
+    }
+
+    // The Pinned section: one row per pin (any kind) with rename / recolor /
+    // open / unpin — the management view for everything pinned.
+    function renderPinnedList(resolved) {
+        const list = sidebar.querySelector('#tm-pinned-list');
+        const section = sidebar.querySelector('[data-section="pins"]');
+        if (!list || !section) return;
+        section.classList.toggle('tm-empty', !resolved.length);
+        list.replaceChildren();
+        resolved.forEach(({ key, entry, descriptor }) => {
+            const shownText = entry.label || descriptor.text;
+            const li = document.createElement('li');
+            li.dataset.depth = 3;
+            li.dataset.search = `${shownText} ${descriptor.text} ${entry.kind || 'admin'}`.toLowerCase();
+            const row = document.createElement('div');
+            row.className = 'tm-tree-row';
+
+            const colorInput = document.createElement('input');
+            colorInput.type = 'color';
+            colorInput.className = 'tm-pin-color';
+            colorInput.value = entry.color || DEFAULT_PIN_COLOR;
+            colorInput.title = 'Pin tab color';
+            colorInput.addEventListener('input', () => setPinColor(key, colorInput.value));
+
+            // Process descriptors carry a prebuilt element whose click handler
+            // (trampoline) doesn't survive cloneNode — the tab consumed the
+            // first one, so build a fresh descriptor for the list row.
+            const rowDescriptor = descriptor.element ? (pinDescriptor(key, entry) || descriptor) : descriptor;
+            let link;
+            if (rowDescriptor.element || rowDescriptor.href) {
+                link = rowDescriptor.element || document.createElement('a');
+                if (rowDescriptor.href) link.href = rowDescriptor.href;
+                link.textContent = shownText;
+                if (rowDescriptor.newTab) {
+                    link.target = '_blank';
+                    link.rel = 'noopener';
+                }
+            } else {
+                link = document.createElement('span');
+                link.className = 'tm-inactive';
+                link.textContent = shownText;
+            }
+            link.title = descriptor.title;
+
+            const kindBadge = document.createElement('span');
+            kindBadge.textContent = ` ${entry.kind === 'config' ? '⚙' : entry.kind === 'process' ? '⛁' : '☰'}`;
+            kindBadge.title = entry.kind === 'config' ? 'Config link' : entry.kind === 'process' ? 'Process link' : 'Admin link';
+            kindBadge.style.cssText = 'opacity:0.6;flex:none;';
+
+            const rename = document.createElement('button');
+            rename.type = 'button';
+            rename.className = 'tm-fav-btn tm-edit-btn';
+            rename.textContent = '✎';
+            rename.title = 'Edit pin display name (drives the tab initials)';
+            rename.addEventListener('click', () => {
+                const value = prompt(`Pin display name for "${descriptor.text}" (leave as original to reset):`,
+                    entry.label || descriptor.text);
+                if (value === null) return;
+                const trimmed = value.trim();
+                setPinLabel(key, trimmed && trimmed !== descriptor.text ? trimmed : '');
+            });
+
+            const unpin = document.createElement('button');
+            unpin.type = 'button';
+            unpin.className = 'tm-fav-btn tm-delete-btn';
+            unpin.textContent = '×';
+            unpin.title = `Unpin ${shownText}`;
+            unpin.addEventListener('click', () => togglePin(key));
+
+            row.append(colorInput, link, kindBadge, rename, unpin);
+            li.appendChild(row);
+            list.appendChild(li);
+        });
     }
 
     function positionErrorLogBtn() {

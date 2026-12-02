@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ General Improvements
 // @namespace    http://tampermonkey.net
-// @version      1.4
+// @version      1.5
 // @description  General CPQ quality of life tweaks
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -22,6 +22,28 @@
 (function () {
     'use strict';
 
+    // CPQ areas only. Fusion-embedded hosts also serve non-CPQ apps under
+    // /fscmUI (e.g. /fscmUI/redwood/product-management/...) — skip those
+    // pages wholesale. Everything else counts as CPQ: /cpq/*, /ords/r/cx-cpq,
+    // /fscmUI/redwood/cx-cpq, and legacy standalone hosts with no /cpq prefix
+    // at all (e.g. <site>.bigmachines.com/admin/...). If a future feature
+    // targets a non-CPQ fscmUI area, whitelist its specific path here rather
+    // than removing the gate.
+    if (window.location.pathname.startsWith('/fscmUI/') && !window.location.pathname.includes('/cx-cpq/')) return;
+
+    // Feature toggles: checked once at init (NOT retroactive — changes apply
+    // on the next page load). Stored in localStorage so the same store serves
+    // the individual scripts, the suite bundle, and iframe contexts alike;
+    // storage is per CPQ site. Managed via the "CPQ feature toggles" dialog
+    // (Tampermonkey menu). Absent id = enabled.
+    function tmFeatureEnabled(id) {
+        try {
+            return JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')[id] !== false;
+        } catch {
+            return true;
+        }
+    }
+
     // APEX opens some editors (e.g. create-edit-attributes) in dialog iframes.
     // Only the menu-definition tools and the View Function stash apply inside
     // frames; everything else (favicon, keep-alive, viewers) runs top-window
@@ -29,13 +51,77 @@
     // the View Function buttons is itself an iframe, so a top-only listener
     // never sees the click.
     if (window.self !== window.top) {
-        setupMenuListTools();
-        installViewFunctionContextStash();
-        installRuleAccessQueueProcessor();
+        if (tmFeatureEnabled('menu-list-tools')) setupMenuListTools();
+        if (tmFeatureEnabled('bml-vscode')) installViewFunctionContextStash();
+        if (tmFeatureEnabled('rule-bulk-add')) installRuleAccessQueueProcessor();
         return;
     }
-    installViewFunctionContextStash();
-    installRuleAccessQueueProcessor();
+    if (tmFeatureEnabled('bml-vscode')) installViewFunctionContextStash();
+    if (tmFeatureEnabled('rule-bulk-add')) installRuleAccessQueueProcessor();
+
+    /***************************
+     * Feature toggle dialog — one menu entry managing every feature across
+     * the whole collection (shared localStorage store, per site).
+     ***************************/
+    (function setupFeatureToggleDialog() {
+        const FEATURES = [
+            ['favicon', 'Custom favicon'],
+            ['variable-labels', 'Attribute variable name labels'],
+            ['attr-copy', 'Variable name / section copy chips'],
+            ['pipeline-viewer', 'Pipeline viewer in new tab'],
+            ['row-open-links', 'Attribute/action ↗ open-in-tab links'],
+            ['show-all-rows', 'List View Show All'],
+            ['search-collapse', 'Global Search collapsible results'],
+            ['menu-list-tools', 'Menu definition import/export'],
+            ['bml-quick-edit', 'Config rule BML quick edit links'],
+            ['bml-vscode', 'BML → VS Code context (harvests & stash)'],
+            ['rule-bulk-add', 'Rule access bulk add'],
+            ['session-tools', 'Session expiry guard & probes'],
+            ['quick-links', 'Quick links sidebar (incl. pinned tabs)'],
+            ['bml-editor-tools', 'BML editor enhancements (tester, copy)'],
+            ['log-viewer', 'Log viewer (log_file.jsp)'],
+            ['diagnostic-logs', 'Diagnostic Logs (API) viewer']
+        ];
+
+        GM_registerMenuCommand('CPQ feature toggles…', () => {
+            document.getElementById('tm-feature-dialog')?.remove();
+            const dialog = document.createElement('dialog');
+            dialog.id = 'tm-feature-dialog';
+            dialog.style.cssText = 'padding:0;border:1px solid #505c7c;border-radius:10px;background:#282e3c;'
+                + 'color:#e2e4ee;font:13px/1.6 system-ui,sans-serif;box-shadow:0 10px 40px rgba(0,0,0,.5);min-width:340px;';
+            const stored = (() => {
+                try { return JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}'); } catch { return {}; }
+            })();
+            dialog.innerHTML = `
+                <div style="padding:12px 16px;font-weight:700;background:#3c455c">CPQ feature toggles</div>
+                <div style="padding:10px 16px;max-height:60vh;overflow-y:auto">
+                    <p style="margin:0 0 8px;color:#8a93ab">Per site; changes apply on the next page load.</p>
+                    ${FEATURES.map(([id, label]) => `
+                        <label style="display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer">
+                            <input type="checkbox" data-feature="${id}" ${stored[id] !== false ? 'checked' : ''}>
+                            <span>${label}</span>
+                        </label>`).join('')}
+                </div>
+                <div style="padding:10px 16px;text-align:right;display:flex;gap:8px;justify-content:flex-end">
+                    <button type="button" data-act="cancel" style="padding:4px 12px;border:1px solid #505c7c;border-radius:6px;background:transparent;color:#e2e4ee;cursor:pointer">Cancel</button>
+                    <button type="button" data-act="save" style="padding:4px 14px;border:none;border-radius:6px;background:#8b95d6;color:#1d2130;font-weight:600;cursor:pointer">Save</button>
+                    <button type="button" data-act="save-reload" style="padding:4px 14px;border:none;border-radius:6px;background:#8fc9a3;color:#1d2130;font-weight:600;cursor:pointer">Save &amp; reload</button>
+                </div>`;
+            const save = () => {
+                const toggles = {};
+                dialog.querySelectorAll('input[data-feature]').forEach(box => {
+                    if (!box.checked) toggles[box.dataset.feature] = false;
+                });
+                localStorage.setItem('tmFeatureToggles', JSON.stringify(toggles));
+            };
+            dialog.querySelector('[data-act="cancel"]').addEventListener('click', () => dialog.close());
+            dialog.querySelector('[data-act="save"]').addEventListener('click', () => { save(); dialog.close(); });
+            dialog.querySelector('[data-act="save-reload"]').addEventListener('click', () => { save(); window.location.reload(); });
+            dialog.addEventListener('close', () => dialog.remove());
+            document.body.append(dialog);
+            dialog.showModal();
+        });
+    })();
 
     const SITE_NAME = window.location.host.split('.')[0];
     const FAVICON_WINDOW = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -314,7 +400,7 @@
     });
 
 
-    initializeFavicon();
+    if (tmFeatureEnabled('favicon')) initializeFavicon();
 
     /***************************
     * Pipeline viewer
@@ -331,6 +417,7 @@
     // Config pages can rebuild this toolbar on soft (history) navigation, so this runs
     // from a persistent observer instead of a one-shot waitForElement.
     function ensurePipelineViewerButtons() {
+        if (!tmFeatureEnabled('pipeline-viewer')) return;
         if (typeof (_BM_USER_FULL_ACCESS) === 'undefined' || _BM_USER_FULL_ACCESS !== true) return;
         if (!window.location.href.includes('cpq/config')) return;
         if (document.getElementById('tm-pipeline-viewer')) return;
@@ -504,6 +591,7 @@
     }
 
     function installAttributeVariableLabels(pageWindow = window) {
+        if (!tmFeatureEnabled('variable-labels')) return () => {};
         const SETTINGS = {
             storageKey: kind => `attributeVariableLabels_${SITE_NAME}_${kind}${kind === 'commerce' ? '_v2' : ''}`,
             variableFontSize: '12px',
@@ -873,7 +961,7 @@
      * own (see Sessions & checksums in LESSONS.md). Prepends a ↗ link ahead
      * of the name.
      ***************************/
-    (function setupTransactionRowOpenLinks() {
+    if (tmFeatureEnabled('row-open-links')) (function setupTransactionRowOpenLinks() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         const PAGE_PATTERN = /\/quote-detail-transaction(-line)?$/;
         // The name span is block-level, so an inline icon would wrap onto its
@@ -990,7 +1078,7 @@
      * report's own Next action while an XHR hook widens that window to cover
      * every row, so APEX renders/swaps the full set itself.
      ***************************/
-    (function setupReportShowAll() {
+    if (tmFeatureEnabled('show-all-rows')) (function setupReportShowAll() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         let widenNextPaginate = false;
 
@@ -1038,6 +1126,55 @@
     })();
 
     /***************************
+     * Global Search on BML — collapsible results. search_script.jsp renders
+     * each hit as its own bordered table: tr.view-header ("Script #N … title")
+     * followed by the script body row (<pre> inside tr.bgcolor-list-*). With
+     * hundreds of hits the page is unscannable — add per-script
+     * Expand | Collapse links in each header plus a global
+     * Expand All | Collapse All bar, starting collapsed.
+     ***************************/
+    if (tmFeatureEnabled('search-collapse')) (function setupGlobalSearchCollapse() {
+        if (!window.location.pathname.includes('/admin/scripts/search_script.jsp')) return;
+
+        function init() {
+            const headers = [...document.querySelectorAll('tr.view-header > td.view-header')]
+                .filter(td => /^\s*Script #\d+/.test(td.textContent));
+            if (!headers.length) return;
+
+            const makeLink = (text, onClick) => {
+                const link = document.createElement('a');
+                link.href = '#';
+                link.textContent = text;
+                link.style.cssText = 'font-weight:700;cursor:pointer;';
+                link.addEventListener('click', event => {
+                    event.preventDefault();
+                    onClick();
+                });
+                return link;
+            };
+
+            const entries = headers.map(td => {
+                const bodyRow = td.closest('tr')?.nextElementSibling;
+                const setOpen = open => { if (bodyRow) bodyRow.style.display = open ? '' : 'none'; };
+                td.append(' | ', makeLink('Expand', () => setOpen(true)), ' | ', makeLink('Collapse', () => setOpen(false)));
+                return setOpen;
+            });
+            const setAll = open => entries.forEach(setOpen => setOpen(open));
+
+            // Global bar above the first result table
+            const bar = document.createElement('div');
+            bar.style.cssText = 'padding:4px 8px;background:#cdd8a8;font-weight:700;font-size:15px;';
+            bar.append(makeLink('Expand All', () => setAll(true)), ' | ', makeLink('Collapse All', () => setAll(false)));
+            headers[0].closest('table')?.before(bar);
+
+            setAll(false);
+        }
+
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
+        else init();
+    })();
+
+    /***************************
      * Session expiry guard — no background traffic. Watches the page's own
      * fetch/XHR responses for the telltale bounce to IDCS/SSO login (an expired
      * session 200s after redirecting there, so failures are otherwise silent)
@@ -1045,7 +1182,7 @@
      * another tab restores the cookies for this origin, so the original tab
      * keeps its unsaved work and the failed action can simply be retried.
      ***************************/
-    (function setupSessionExpiryGuard() {
+    if (tmFeatureEnabled('session-tools')) (function setupSessionExpiryGuard() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         const ENABLED_KEY = 'expiryGuardEnabled';
         // Default OFF: at least one false positive has been observed and the
@@ -1214,7 +1351,7 @@
      * tmCommerceVars ("p:/d:/a:/attr:<id>").
      * admin-quick-links.user.js also writes process entries here.
      ***************************/
-    (function setupCommerceVarHarvest() {
+    if (tmFeatureEnabled('bml-vscode')) (function setupCommerceVarHarvest() {
 
         function putVar(stored, kind, id, varName) {
             if (!id || !varName || !TM_VAR_NAME_PATTERN.test(varName)) return false;
@@ -1636,7 +1773,7 @@
 
     // Parent side: "⇪ Add from list" next to the rule editor's Add Access
     // button. Stores the queue and keeps reopening the drawer until done.
-    (function setupRuleAccessBulkAdd() {
+    if (tmFeatureEnabled('rule-bulk-add')) (function setupRuleAccessBulkAdd() {
         let pumpTimer = null;
         let lastOpenClick = 0;
         let statusEl = null;
@@ -1753,7 +1890,7 @@
      * "Add from list" bulk add consumes. Only attributes currently rendered
      * in the DOM are captured (expand the section first if it loads lazily).
      ***************************/
-    (function setupCollapsibleAttributeCopy() {
+    if (tmFeatureEnabled('attr-copy')) (function setupCollapsibleAttributeCopy() {
 
         // Form fields carry data-field-name; on-screen array sets render as a
         // plain table whose columns carry data-field (th[data-field=
@@ -1836,7 +1973,7 @@
         return typeof entry === 'string' ? entry : entry?.v;
     }
 
-    (function setupRuleVarHarvest() {
+    if (tmFeatureEnabled('bml-vscode')) (function setupRuleVarHarvest() {
         function harvest() {
             const links = document.querySelectorAll('a[href*="edit-rule-config"]');
             if (!links.length) return;
@@ -1884,7 +2021,7 @@
      * its action BML in a new tab — skipping the checksummed intermediate page
      * and the expensive rule-page reload on the way back.
      ***************************/
-    (function setupBmlQuickEdit() {
+    if (tmFeatureEnabled('bml-quick-edit')) (function setupBmlQuickEdit() {
         if (!window.location.pathname.includes('edit-rule-config')) return;
 
         // apex may not exist at script start; resolve lazily from the page window
@@ -1996,7 +2133,7 @@
      * "Variable Name" column renders as td[headers=VARIABLE_NAME]. Add a small
      * always-visible copy button (dimmed until hover) to each cell.
      ***************************/
-    (function setupVarNameCopy() {
+    if (tmFeatureEnabled('attr-copy')) (function setupVarNameCopy() {
         GM_addStyle(`
             .tm-varcopy {
                 margin-right: 8px;
@@ -2069,7 +2206,7 @@
      * List adds options from the same format by driving the page's own
      * Add Entry button + inputs so the normal save path fires.
      ***************************/
-    setupMenuListTools();
+    if (tmFeatureEnabled('menu-list-tools')) setupMenuListTools();
     function setupMenuListTools() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         const pageDoc = pageWindow.document;

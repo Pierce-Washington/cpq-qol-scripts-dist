@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BML Editor Copy/Paste
 // @namespace    http://tampermonkey.net
-// @version      1.3
+// @version      1.4
 // @description  Improvements for BML Editor Pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/*/bml/bml-edit?*
@@ -26,6 +26,12 @@
 
 (function () {
     'use strict';
+
+    // Feature toggle (managed from general.user.js "CPQ feature toggles"
+    // dialog; shared localStorage store, per site; checked at init only).
+    try {
+        if (JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')['bml-editor-tools'] === false) return;
+    } catch { /* unreadable store = enabled */ }
 
     // These identify the function editor section for the tester Attributes tables.
     const TABLE_ID = 'cx-cpq-bml-validator-function-inputs-table';

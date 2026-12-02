@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ QoL Suite
 // @namespace    http://tampermonkey.net
-// @version      1.15
+// @version      1.16
 // @description  All CPQ quality-of-life userscripts in one install (generated bundle - do not edit)
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -55,12 +55,34 @@
         });
     }
 
-    console.info('[tm-cpq-suite] v1.15 -', "general.user.js@1.4, admin-quick-links.user.js@1.6, bml-editor.user.js@1.3, log-viewer.user.js@1.0, diagnostic-logs-api.user.js@1.0");
+    console.info('[tm-cpq-suite] v1.16 -', "general.user.js@1.5, admin-quick-links.user.js@1.7, bml-editor.user.js@1.4, log-viewer.user.js@1.1, diagnostic-logs-api.user.js@1.1");
 
-/* ========== general.user.js (v1.4) ========== */
+/* ========== general.user.js (v1.5) ========== */
 if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*", "https://*.oraclegovcloud2.com/*", "https://*.bigmachines.com/ords/r/cx-cpq/administration/*", "https://*.bigmachines.com/*"])) {
 (function () {
     'use strict';
+
+    // CPQ areas only. Fusion-embedded hosts also serve non-CPQ apps under
+    // /fscmUI (e.g. /fscmUI/redwood/product-management/...) — skip those
+    // pages wholesale. Everything else counts as CPQ: /cpq/*, /ords/r/cx-cpq,
+    // /fscmUI/redwood/cx-cpq, and legacy standalone hosts with no /cpq prefix
+    // at all (e.g. <site>.bigmachines.com/admin/...). If a future feature
+    // targets a non-CPQ fscmUI area, whitelist its specific path here rather
+    // than removing the gate.
+    if (window.location.pathname.startsWith('/fscmUI/') && !window.location.pathname.includes('/cx-cpq/')) return;
+
+    // Feature toggles: checked once at init (NOT retroactive — changes apply
+    // on the next page load). Stored in localStorage so the same store serves
+    // the individual scripts, the suite bundle, and iframe contexts alike;
+    // storage is per CPQ site. Managed via the "CPQ feature toggles" dialog
+    // (Tampermonkey menu). Absent id = enabled.
+    function tmFeatureEnabled(id) {
+        try {
+            return JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')[id] !== false;
+        } catch {
+            return true;
+        }
+    }
 
     // APEX opens some editors (e.g. create-edit-attributes) in dialog iframes.
     // Only the menu-definition tools and the View Function stash apply inside
@@ -69,13 +91,77 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
     // the View Function buttons is itself an iframe, so a top-only listener
     // never sees the click.
     if (window.self !== window.top) {
-        setupMenuListTools();
-        installViewFunctionContextStash();
-        installRuleAccessQueueProcessor();
+        if (tmFeatureEnabled('menu-list-tools')) setupMenuListTools();
+        if (tmFeatureEnabled('bml-vscode')) installViewFunctionContextStash();
+        if (tmFeatureEnabled('rule-bulk-add')) installRuleAccessQueueProcessor();
         return;
     }
-    installViewFunctionContextStash();
-    installRuleAccessQueueProcessor();
+    if (tmFeatureEnabled('bml-vscode')) installViewFunctionContextStash();
+    if (tmFeatureEnabled('rule-bulk-add')) installRuleAccessQueueProcessor();
+
+    /***************************
+     * Feature toggle dialog — one menu entry managing every feature across
+     * the whole collection (shared localStorage store, per site).
+     ***************************/
+    (function setupFeatureToggleDialog() {
+        const FEATURES = [
+            ['favicon', 'Custom favicon'],
+            ['variable-labels', 'Attribute variable name labels'],
+            ['attr-copy', 'Variable name / section copy chips'],
+            ['pipeline-viewer', 'Pipeline viewer in new tab'],
+            ['row-open-links', 'Attribute/action ↗ open-in-tab links'],
+            ['show-all-rows', 'List View Show All'],
+            ['search-collapse', 'Global Search collapsible results'],
+            ['menu-list-tools', 'Menu definition import/export'],
+            ['bml-quick-edit', 'Config rule BML quick edit links'],
+            ['bml-vscode', 'BML → VS Code context (harvests & stash)'],
+            ['rule-bulk-add', 'Rule access bulk add'],
+            ['session-tools', 'Session expiry guard & probes'],
+            ['quick-links', 'Quick links sidebar (incl. pinned tabs)'],
+            ['bml-editor-tools', 'BML editor enhancements (tester, copy)'],
+            ['log-viewer', 'Log viewer (log_file.jsp)'],
+            ['diagnostic-logs', 'Diagnostic Logs (API) viewer']
+        ];
+
+        GM_registerMenuCommand('CPQ feature toggles…', () => {
+            document.getElementById('tm-feature-dialog')?.remove();
+            const dialog = document.createElement('dialog');
+            dialog.id = 'tm-feature-dialog';
+            dialog.style.cssText = 'padding:0;border:1px solid #505c7c;border-radius:10px;background:#282e3c;'
+                + 'color:#e2e4ee;font:13px/1.6 system-ui,sans-serif;box-shadow:0 10px 40px rgba(0,0,0,.5);min-width:340px;';
+            const stored = (() => {
+                try { return JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}'); } catch { return {}; }
+            })();
+            dialog.innerHTML = `
+                <div style="padding:12px 16px;font-weight:700;background:#3c455c">CPQ feature toggles</div>
+                <div style="padding:10px 16px;max-height:60vh;overflow-y:auto">
+                    <p style="margin:0 0 8px;color:#8a93ab">Per site; changes apply on the next page load.</p>
+                    ${FEATURES.map(([id, label]) => `
+                        <label style="display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer">
+                            <input type="checkbox" data-feature="${id}" ${stored[id] !== false ? 'checked' : ''}>
+                            <span>${label}</span>
+                        </label>`).join('')}
+                </div>
+                <div style="padding:10px 16px;text-align:right;display:flex;gap:8px;justify-content:flex-end">
+                    <button type="button" data-act="cancel" style="padding:4px 12px;border:1px solid #505c7c;border-radius:6px;background:transparent;color:#e2e4ee;cursor:pointer">Cancel</button>
+                    <button type="button" data-act="save" style="padding:4px 14px;border:none;border-radius:6px;background:#8b95d6;color:#1d2130;font-weight:600;cursor:pointer">Save</button>
+                    <button type="button" data-act="save-reload" style="padding:4px 14px;border:none;border-radius:6px;background:#8fc9a3;color:#1d2130;font-weight:600;cursor:pointer">Save &amp; reload</button>
+                </div>`;
+            const save = () => {
+                const toggles = {};
+                dialog.querySelectorAll('input[data-feature]').forEach(box => {
+                    if (!box.checked) toggles[box.dataset.feature] = false;
+                });
+                localStorage.setItem('tmFeatureToggles', JSON.stringify(toggles));
+            };
+            dialog.querySelector('[data-act="cancel"]').addEventListener('click', () => dialog.close());
+            dialog.querySelector('[data-act="save"]').addEventListener('click', () => { save(); dialog.close(); });
+            dialog.querySelector('[data-act="save-reload"]').addEventListener('click', () => { save(); window.location.reload(); });
+            dialog.addEventListener('close', () => dialog.remove());
+            document.body.append(dialog);
+            dialog.showModal();
+        });
+    })();
 
     const SITE_NAME = window.location.host.split('.')[0];
     const FAVICON_WINDOW = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -354,7 +440,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
     });
 
 
-    initializeFavicon();
+    if (tmFeatureEnabled('favicon')) initializeFavicon();
 
     /***************************
     * Pipeline viewer
@@ -371,6 +457,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
     // Config pages can rebuild this toolbar on soft (history) navigation, so this runs
     // from a persistent observer instead of a one-shot waitForElement.
     function ensurePipelineViewerButtons() {
+        if (!tmFeatureEnabled('pipeline-viewer')) return;
         if (typeof (_BM_USER_FULL_ACCESS) === 'undefined' || _BM_USER_FULL_ACCESS !== true) return;
         if (!window.location.href.includes('cpq/config')) return;
         if (document.getElementById('tm-pipeline-viewer')) return;
@@ -544,6 +631,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
     }
 
     function installAttributeVariableLabels(pageWindow = window) {
+        if (!tmFeatureEnabled('variable-labels')) return () => {};
         const SETTINGS = {
             storageKey: kind => `attributeVariableLabels_${SITE_NAME}_${kind}${kind === 'commerce' ? '_v2' : ''}`,
             variableFontSize: '12px',
@@ -913,7 +1001,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
      * own (see Sessions & checksums in LESSONS.md). Prepends a ↗ link ahead
      * of the name.
      ***************************/
-    (function setupTransactionRowOpenLinks() {
+    if (tmFeatureEnabled('row-open-links')) (function setupTransactionRowOpenLinks() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         const PAGE_PATTERN = /\/quote-detail-transaction(-line)?$/;
         // The name span is block-level, so an inline icon would wrap onto its
@@ -1030,7 +1118,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
      * report's own Next action while an XHR hook widens that window to cover
      * every row, so APEX renders/swaps the full set itself.
      ***************************/
-    (function setupReportShowAll() {
+    if (tmFeatureEnabled('show-all-rows')) (function setupReportShowAll() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         let widenNextPaginate = false;
 
@@ -1078,6 +1166,55 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
     })();
 
     /***************************
+     * Global Search on BML — collapsible results. search_script.jsp renders
+     * each hit as its own bordered table: tr.view-header ("Script #N … title")
+     * followed by the script body row (<pre> inside tr.bgcolor-list-*). With
+     * hundreds of hits the page is unscannable — add per-script
+     * Expand | Collapse links in each header plus a global
+     * Expand All | Collapse All bar, starting collapsed.
+     ***************************/
+    if (tmFeatureEnabled('search-collapse')) (function setupGlobalSearchCollapse() {
+        if (!window.location.pathname.includes('/admin/scripts/search_script.jsp')) return;
+
+        function init() {
+            const headers = [...document.querySelectorAll('tr.view-header > td.view-header')]
+                .filter(td => /^\s*Script #\d+/.test(td.textContent));
+            if (!headers.length) return;
+
+            const makeLink = (text, onClick) => {
+                const link = document.createElement('a');
+                link.href = '#';
+                link.textContent = text;
+                link.style.cssText = 'font-weight:700;cursor:pointer;';
+                link.addEventListener('click', event => {
+                    event.preventDefault();
+                    onClick();
+                });
+                return link;
+            };
+
+            const entries = headers.map(td => {
+                const bodyRow = td.closest('tr')?.nextElementSibling;
+                const setOpen = open => { if (bodyRow) bodyRow.style.display = open ? '' : 'none'; };
+                td.append(' | ', makeLink('Expand', () => setOpen(true)), ' | ', makeLink('Collapse', () => setOpen(false)));
+                return setOpen;
+            });
+            const setAll = open => entries.forEach(setOpen => setOpen(open));
+
+            // Global bar above the first result table
+            const bar = document.createElement('div');
+            bar.style.cssText = 'padding:4px 8px;background:#cdd8a8;font-weight:700;font-size:15px;';
+            bar.append(makeLink('Expand All', () => setAll(true)), ' | ', makeLink('Collapse All', () => setAll(false)));
+            headers[0].closest('table')?.before(bar);
+
+            setAll(false);
+        }
+
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
+        else init();
+    })();
+
+    /***************************
      * Session expiry guard — no background traffic. Watches the page's own
      * fetch/XHR responses for the telltale bounce to IDCS/SSO login (an expired
      * session 200s after redirecting there, so failures are otherwise silent)
@@ -1085,7 +1222,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
      * another tab restores the cookies for this origin, so the original tab
      * keeps its unsaved work and the failed action can simply be retried.
      ***************************/
-    (function setupSessionExpiryGuard() {
+    if (tmFeatureEnabled('session-tools')) (function setupSessionExpiryGuard() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         const ENABLED_KEY = 'expiryGuardEnabled';
         // Default OFF: at least one false positive has been observed and the
@@ -1254,7 +1391,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
      * tmCommerceVars ("p:/d:/a:/attr:<id>").
      * admin-quick-links.user.js also writes process entries here.
      ***************************/
-    (function setupCommerceVarHarvest() {
+    if (tmFeatureEnabled('bml-vscode')) (function setupCommerceVarHarvest() {
 
         function putVar(stored, kind, id, varName) {
             if (!id || !varName || !TM_VAR_NAME_PATTERN.test(varName)) return false;
@@ -1676,7 +1813,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
 
     // Parent side: "⇪ Add from list" next to the rule editor's Add Access
     // button. Stores the queue and keeps reopening the drawer until done.
-    (function setupRuleAccessBulkAdd() {
+    if (tmFeatureEnabled('rule-bulk-add')) (function setupRuleAccessBulkAdd() {
         let pumpTimer = null;
         let lastOpenClick = 0;
         let statusEl = null;
@@ -1793,7 +1930,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
      * "Add from list" bulk add consumes. Only attributes currently rendered
      * in the DOM are captured (expand the section first if it loads lazily).
      ***************************/
-    (function setupCollapsibleAttributeCopy() {
+    if (tmFeatureEnabled('attr-copy')) (function setupCollapsibleAttributeCopy() {
 
         // Form fields carry data-field-name; on-screen array sets render as a
         // plain table whose columns carry data-field (th[data-field=
@@ -1876,7 +2013,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
         return typeof entry === 'string' ? entry : entry?.v;
     }
 
-    (function setupRuleVarHarvest() {
+    if (tmFeatureEnabled('bml-vscode')) (function setupRuleVarHarvest() {
         function harvest() {
             const links = document.querySelectorAll('a[href*="edit-rule-config"]');
             if (!links.length) return;
@@ -1924,7 +2061,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
      * its action BML in a new tab — skipping the checksummed intermediate page
      * and the expensive rule-page reload on the way back.
      ***************************/
-    (function setupBmlQuickEdit() {
+    if (tmFeatureEnabled('bml-quick-edit')) (function setupBmlQuickEdit() {
         if (!window.location.pathname.includes('edit-rule-config')) return;
 
         // apex may not exist at script start; resolve lazily from the page window
@@ -2036,7 +2173,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
      * "Variable Name" column renders as td[headers=VARIABLE_NAME]. Add a small
      * always-visible copy button (dimmed until hover) to each cell.
      ***************************/
-    (function setupVarNameCopy() {
+    if (tmFeatureEnabled('attr-copy')) (function setupVarNameCopy() {
         GM_addStyle(`
             .tm-varcopy {
                 margin-right: 8px;
@@ -2109,7 +2246,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
      * List adds options from the same format by driving the page's own
      * Add Entry button + inputs so the normal save path fires.
      ***************************/
-    setupMenuListTools();
+    if (tmFeatureEnabled('menu-list-tools')) setupMenuListTools();
     function setupMenuListTools() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         const pageDoc = pageWindow.document;
@@ -2479,10 +2616,21 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
 })();
 }
 
-/* ========== admin-quick-links.user.js (v1.6) ========== */
+/* ========== admin-quick-links.user.js (v1.7) ========== */
 if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*", "https://*.oraclegovcloud2.com/*", "https://*.bigmachines.com/ords/r/cx-cpq/administration/*", "https://*.bigmachines.com/*"])) {
 (function () {
     'use strict';
+
+    // CPQ areas only: Fusion-embedded hosts also serve non-CPQ apps under
+    // /fscmUI (e.g. product-management landing pages) — skip those. See the
+    // matching gate in general.user.js for the reasoning.
+    if (window.location.pathname.startsWith('/fscmUI/') && !window.location.pathname.includes('/cx-cpq/')) return;
+
+    // Feature toggle (managed from general.user.js "CPQ feature toggles"
+    // dialog; shared localStorage store, per site; checked at init only).
+    try {
+        if (JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')['quick-links'] === false) return;
+    } catch { /* unreadable store = enabled */ }
 
     // 1. Build the necessary data from what's available on the page (mostly APEX).
 
@@ -2521,9 +2669,9 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
     // clicking page's session instead yields ORA-01403 / a fresh re-auth).
     (function handleProcessTrampoline() {
         let pending;
-        try { pending = JSON.parse(sessionStorage.getItem('tmProcessTrampoline') || 'null'); } catch { return; }
+        try { pending = JSON.parse(localStorage.getItem('tmProcessTrampoline') || 'null'); } catch { return; }
         if (!pending) return;
-        sessionStorage.removeItem('tmProcessTrampoline');
+        localStorage.removeItem('tmProcessTrampoline');
         if (!pending.page || !/^[a-z0-9-]+$/.test(pending.page) || Date.now() - (pending.ts || 0) > 30000) return;
         const here = new URL(window.location.href);
         if (!here.pathname.endsWith('/quote-detail-about')) return;
@@ -3072,6 +3220,13 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
         <button id="tm-sidebar-toggle">◀</button>
         <div class="tm-sidebar-header">Quick Links</div>
         <div class="tm-sidebar-content">
+            <section class="tm-section" data-section="pins">
+                <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Pinned</button>
+                <div class="tm-section-body">
+                    <div class="tm-empty-message">Nothing pinned yet — use 📌 on any link.</div>
+                    <ul id="tm-pinned-list" class="tm-tree"></ul>
+                </div>
+            </section>
             <section class="tm-section" data-section="admin">
                 <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Admin</button>
                 <div class="tm-section-body">
@@ -3319,7 +3474,7 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
                 a.title = `Selects the process, then opens ${text}`;
                 a.addEventListener('click', () => {
                     try {
-                        sessionStorage.setItem('tmProcessTrampoline', JSON.stringify({
+                        localStorage.setItem('tmProcessTrampoline', JSON.stringify({
                             processId: pid, page, ts: Date.now()
                         }));
                     } catch { /* best effort; falls back to landing on About */ }
@@ -3523,6 +3678,11 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
     const CUSTOM_KEY = `customLinks_${SITE_NAME}`;
     let customLinks = JSON.parse(GM_getValue(CUSTOM_KEY, '[]'));
     let adminFavorites = JSON.parse(GM_getValue(FAV_KEY, '[]'));
+    // Display-name overrides for standard links: the link's key (and thus
+    // favorites/pins) keeps the ORIGINAL name; only what's shown changes.
+    const LINK_RENAME_KEY = `linkRenames_${SITE_NAME}`;
+    let linkRenames = JSON.parse(GM_getValue(LINK_RENAME_KEY, '{}'));
+    const displayText = (key, fallback) => linkRenames[key] || fallback;
     const expandedGroups = new Set();
     const customForm = sidebar.querySelector('#tm-custom-form');
 
@@ -3597,6 +3757,61 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
         renderAdminLinks();
     }
 
+    // Standard links keep their identity; only the shown name changes.
+    function renameStandardLink(key, originalText) {
+        const value = prompt(`Display name for "${originalText}" (leave as original to reset):`,
+            linkRenames[key] || originalText);
+        if (value === null) return;
+        const trimmed = value.trim();
+        if (!trimmed || trimmed === originalText) delete linkRenames[key];
+        else linkRenames[key] = trimmed;
+        GM_setValue(LINK_RENAME_KEY, JSON.stringify(linkRenames));
+        renderAdminLinks();
+        renderPinnedFavorites();
+    }
+
+    // Custom links are edited in place (name and/or URL); a rename changes the
+    // link's key, so favorites and pins are remapped to follow it.
+    function editCustomLink(text) {
+        const link = customLinks.find(candidate => candidate.text === text);
+        if (!link) return;
+        const newName = prompt('Link name:', link.text);
+        if (newName === null) return;
+        const newUrl = prompt('URL on this site:', link.path);
+        if (newUrl === null) return;
+        const trimmedName = newName.trim() || link.text;
+        let path;
+        try {
+            path = customPath(newUrl.trim() || link.path);
+        } catch (validationError) {
+            alert(validationError.message);
+            return;
+        }
+        if (trimmedName.toLowerCase() !== link.text.toLowerCase()
+            && customLinks.some(candidate => candidate !== link && candidate.text.toLowerCase() === trimmedName.toLowerCase())) {
+            alert('Enter a unique link name.');
+            return;
+        }
+        const oldKey = linkKey(CUSTOM_GROUP, link.text);
+        const newKey = linkKey(CUSTOM_GROUP, trimmedName);
+        link.text = trimmedName;
+        link.path = path;
+        GM_setValue(CUSTOM_KEY, JSON.stringify(customLinks));
+        ADMIN_ITEMS.delete(oldKey);
+        ADMIN_ITEMS.set(newKey, { category: CUSTOM_GROUP, text: trimmedName, path });
+        if (oldKey !== newKey) {
+            adminFavorites = adminFavorites.map(key => (key === oldKey ? newKey : key));
+            GM_setValue(FAV_KEY, JSON.stringify(adminFavorites));
+            if (favPins[oldKey]) {
+                favPins[newKey] = favPins[oldKey];
+                delete favPins[oldKey];
+                savePins();
+            }
+        }
+        renderAdminLinks();
+        renderPinnedFavorites();
+    }
+
     function toggleFavorite(key) {
         const removing = adminFavorites.includes(key);
         adminFavorites = removing
@@ -3611,9 +3826,53 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
         renderAdminLinks();
     }
 
+    // Auto-color for new pins: read the hues already in use, find the widest
+    // gap on the hue wheel, and take its midpoint — so a new pin always lands
+    // in the least-occupied part of the spectrum (inferred, not predefined).
+    function hueOfHex(hex) {
+        const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        if (max === min) return null; // grayscale carries no hue
+        const d = max - min;
+        let hue;
+        if (max === r) hue = ((g - b) / d) % 6;
+        else if (max === g) hue = (b - r) / d + 2;
+        else hue = (r - g) / d + 4;
+        return (hue * 60 + 360) % 360;
+    }
+
+    function hslToHex(h, s, l) {
+        const f = n => {
+            const k = (n + h / 30) % 12;
+            const c = l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+            return Math.round(c * 255).toString(16).padStart(2, '0');
+        };
+        return `#${f(0)}${f(8)}${f(4)}`;
+    }
+
+    function nextPinColor() {
+        const hues = Object.values(favPins)
+            .map(entry => hueOfHex(entry.color || DEFAULT_PIN_COLOR))
+            .filter(hue => hue !== null)
+            .sort((a, b) => a - b);
+        if (!hues.length) return DEFAULT_PIN_COLOR;
+        let bestStart = hues[hues.length - 1];
+        let bestGap = hues[0] + 360 - bestStart; // wrap-around gap
+        for (let i = 1; i < hues.length; i++) {
+            const gap = hues[i] - hues[i - 1];
+            if (gap > bestGap) {
+                bestGap = gap;
+                bestStart = hues[i - 1];
+            }
+        }
+        // Saturation/lightness in the same range as the existing palette
+        return hslToHex((bestStart + bestGap / 2) % 360, 0.48, 0.62);
+    }
+
     function togglePin(key, entry) {
         if (key in favPins) delete favPins[key];
-        else favPins[key] = { color: DEFAULT_PIN_COLOR, kind: 'admin', ...entry };
+        else favPins[key] = { color: nextPinColor(), kind: 'admin', ...entry };
         savePins();
         renderPinnedFavorites();
         renderAdminLinks();
@@ -3682,14 +3941,16 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
             const key = linkKey(category, text);
             const li = document.createElement('li');
             li.dataset.depth = 3;
-            li.dataset.search = `${text} ${category}`.toLowerCase();
+            const shown = category === CUSTOM_GROUP ? text : displayText(key, text);
+            li.dataset.search = `${text} ${shown} ${category}`.toLowerCase();
 
             const linkRow = document.createElement('div');
             linkRow.className = 'tm-tree-row';
             const a = document.createElement('a');
             a.href = adminHref(path);
-            a.textContent = text;
-            a.title = isFavorites ? `${category} › ${text}` : text;
+            a.textContent = shown;
+            a.title = (isFavorites ? `${category} › ${shown}` : shown)
+                + (shown !== text ? ` (originally "${text}")` : '');
             if (isCurrentPath(path)) a.classList.add('tm-current');
 
             const fav = document.createElement('button');
@@ -3700,7 +3961,16 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
             fav.title = isFavorites ? 'Remove from favorites' : 'Add to favorites';
             fav.addEventListener('click', () => toggleFavorite(key));
 
-            linkRow.append(a, fav);
+            const edit = document.createElement('button');
+            edit.type = 'button';
+            edit.className = 'tm-fav-btn tm-edit-btn';
+            edit.textContent = '✎';
+            edit.title = category === CUSTOM_GROUP ? 'Edit link name / URL' : 'Rename link';
+            edit.addEventListener('click', () => (category === CUSTOM_GROUP
+                ? editCustomLink(text)
+                : renameStandardLink(key, text)));
+
+            linkRow.append(a, fav, edit);
             if (isFavorites) linkRow.append(makePinControls(key, { kind: 'admin' }));
             if (category === CUSTOM_GROUP) {
                 const remove = document.createElement('button');
@@ -4106,7 +4376,7 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
                 url.searchParams.forEach((value, key) => {
                     if (key !== 'session' && key !== 'cs') params[key] = value;
                 });
-                sessionStorage.setItem('tmProcessTrampoline', JSON.stringify({
+                localStorage.setItem('tmProcessTrampoline', JSON.stringify({
                     processId: String(processId),
                     page: url.pathname.split('/').pop(),
                     params,
@@ -4159,28 +4429,42 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
             if (link.tagName !== 'A') {
                 return { inactive: true, text: entry.text, title: `${entry.text} — visit the process once this session to activate` };
             }
-            // Same-tab on purpose: the trampoline rides sessionStorage, which
-            // doesn't follow into a new tab.
-            return { element: link, text: entry.text, title: `Process › ${entry.text}`, newTab: false };
+            // New tab is fine: the trampoline pending-state rides localStorage
+            // (shared across tabs), so the About hop completes in the new tab.
+            return { element: link, text: entry.text, title: `Process › ${entry.text}`, newTab: true };
         }
         const item = ADMIN_ITEMS.get(key);
         if (!item) return null;
-        return { href: adminHref(item.path), text: item.text, title: `${item.category} › ${item.text}`, newTab: true };
+        const shown = item.category === CUSTOM_GROUP ? item.text : displayText(key, item.text);
+        return { href: adminHref(item.path), text: shown, title: `${item.category} › ${shown}`, newTab: true };
+    }
+
+    // Optional per-pin display name: drives the tab glyph/tooltip (and the
+    // Pinned section) without touching the underlying link.
+    function setPinLabel(key, label) {
+        if (!favPins[key]) return;
+        if (label) favPins[key].label = label;
+        else delete favPins[key].label;
+        savePins();
+        renderPinnedFavorites();
+    }
+
+    // Multi-word names use the first two words' initials (Data Tables → DT);
+    // single-word names use their first letter.
+    function pinGlyphFor(text) {
+        const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+        return words.length > 1
+            ? (words[0][0] + words[1][0]).toUpperCase()
+            : (words[0]?.[0] || '•').toUpperCase();
     }
 
     function renderPinnedFavorites() {
         sidebar.querySelectorAll('.tm-fav-pin').forEach(el => el.remove());
-        // Multi-word names use the first two words' initials (Data Tables →
-        // DT); single-word names use their first letter.
-        const glyphFor = text => {
-            const words = String(text || '').trim().split(/\s+/).filter(Boolean);
-            return words.length > 1
-                ? (words[0][0] + words[1][0]).toUpperCase()
-                : (words[0]?.[0] || '•').toUpperCase();
-        };
-        Object.entries(favPins).forEach(([key, entry]) => {
-            const descriptor = pinDescriptor(key, entry);
-            if (!descriptor) return;
+        const resolved = Object.entries(favPins)
+            .map(([key, entry]) => ({ key, entry, descriptor: pinDescriptor(key, entry) }))
+            .filter(({ descriptor }) => descriptor);
+        resolved.forEach(({ entry, descriptor }) => {
+            const shownText = entry.label || descriptor.text;
             const tab = descriptor.element || document.createElement('a');
             tab.className = 'tm-fav-pin';
             if (descriptor.href) tab.href = descriptor.href;
@@ -4188,16 +4472,91 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
                 tab.target = '_blank';
                 tab.rel = 'noopener';
             }
-            const glyph = glyphFor(descriptor.text);
+            const glyph = pinGlyphFor(shownText);
             tab.textContent = glyph;
             tab.dataset.glyphLen = String(glyph.length);
-            tab.title = descriptor.title;
+            tab.title = descriptor.title + (entry.label ? ` — shown as "${entry.label}"` : '');
             tab.style.background = entry.color || DEFAULT_PIN_COLOR;
             tab.style.color = pinTextColor(entry.color || DEFAULT_PIN_COLOR);
             if (descriptor.inactive) tab.style.opacity = '0.45';
             sidebar.appendChild(tab);
         });
+        renderPinnedList(resolved);
         positionErrorLogBtn();
+    }
+
+    // The Pinned section: one row per pin (any kind) with rename / recolor /
+    // open / unpin — the management view for everything pinned.
+    function renderPinnedList(resolved) {
+        const list = sidebar.querySelector('#tm-pinned-list');
+        const section = sidebar.querySelector('[data-section="pins"]');
+        if (!list || !section) return;
+        section.classList.toggle('tm-empty', !resolved.length);
+        list.replaceChildren();
+        resolved.forEach(({ key, entry, descriptor }) => {
+            const shownText = entry.label || descriptor.text;
+            const li = document.createElement('li');
+            li.dataset.depth = 3;
+            li.dataset.search = `${shownText} ${descriptor.text} ${entry.kind || 'admin'}`.toLowerCase();
+            const row = document.createElement('div');
+            row.className = 'tm-tree-row';
+
+            const colorInput = document.createElement('input');
+            colorInput.type = 'color';
+            colorInput.className = 'tm-pin-color';
+            colorInput.value = entry.color || DEFAULT_PIN_COLOR;
+            colorInput.title = 'Pin tab color';
+            colorInput.addEventListener('input', () => setPinColor(key, colorInput.value));
+
+            // Process descriptors carry a prebuilt element whose click handler
+            // (trampoline) doesn't survive cloneNode — the tab consumed the
+            // first one, so build a fresh descriptor for the list row.
+            const rowDescriptor = descriptor.element ? (pinDescriptor(key, entry) || descriptor) : descriptor;
+            let link;
+            if (rowDescriptor.element || rowDescriptor.href) {
+                link = rowDescriptor.element || document.createElement('a');
+                if (rowDescriptor.href) link.href = rowDescriptor.href;
+                link.textContent = shownText;
+                if (rowDescriptor.newTab) {
+                    link.target = '_blank';
+                    link.rel = 'noopener';
+                }
+            } else {
+                link = document.createElement('span');
+                link.className = 'tm-inactive';
+                link.textContent = shownText;
+            }
+            link.title = descriptor.title;
+
+            const kindBadge = document.createElement('span');
+            kindBadge.textContent = ` ${entry.kind === 'config' ? '⚙' : entry.kind === 'process' ? '⛁' : '☰'}`;
+            kindBadge.title = entry.kind === 'config' ? 'Config link' : entry.kind === 'process' ? 'Process link' : 'Admin link';
+            kindBadge.style.cssText = 'opacity:0.6;flex:none;';
+
+            const rename = document.createElement('button');
+            rename.type = 'button';
+            rename.className = 'tm-fav-btn tm-edit-btn';
+            rename.textContent = '✎';
+            rename.title = 'Edit pin display name (drives the tab initials)';
+            rename.addEventListener('click', () => {
+                const value = prompt(`Pin display name for "${descriptor.text}" (leave as original to reset):`,
+                    entry.label || descriptor.text);
+                if (value === null) return;
+                const trimmed = value.trim();
+                setPinLabel(key, trimmed && trimmed !== descriptor.text ? trimmed : '');
+            });
+
+            const unpin = document.createElement('button');
+            unpin.type = 'button';
+            unpin.className = 'tm-fav-btn tm-delete-btn';
+            unpin.textContent = '×';
+            unpin.title = `Unpin ${shownText}`;
+            unpin.addEventListener('click', () => togglePin(key));
+
+            row.append(colorInput, link, kindBadge, rename, unpin);
+            li.appendChild(row);
+            list.appendChild(li);
+        });
     }
 
     function positionErrorLogBtn() {
@@ -4278,10 +4637,16 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
 })();
 }
 
-/* ========== bml-editor.user.js (v1.3) ========== */
+/* ========== bml-editor.user.js (v1.4) ========== */
 if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com/*/bml/bml-edit?*", "https://*.bigmachines.com/*/bml/bml-edit?*", "https://*.oraclegovcloud2.com/*/application/container/bml*", "https://*.bigmachines.com/*/application/container/bml*", "https://*.oraclegovcloud2.com/*/configuration/pipeline_viewer_config.jsp*", "https://*.bigmachines.com/*/configuration/pipeline_viewer_config.jsp*", "https://*.oraclegovcloud2.com/*/spring/bmllibrary*", "https://*.bigmachines.com/*/spring/bmllibrary*", "https://*.oraclegovcloud2.com/cpq/admin/*", "https://*.bigmachines.com/cpq/admin/*"])) {
 (function () {
     'use strict';
+
+    // Feature toggle (managed from general.user.js "CPQ feature toggles"
+    // dialog; shared localStorage store, per site; checked at init only).
+    try {
+        if (JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')['bml-editor-tools'] === false) return;
+    } catch { /* unreadable store = enabled */ }
 
     // These identify the function editor section for the tester Attributes tables.
     const TABLE_ID = 'cx-cpq-bml-validator-function-inputs-table';
@@ -5870,10 +6235,16 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
 })();
 }
 
-/* ========== log-viewer.user.js (v1.0) ========== */
+/* ========== log-viewer.user.js (v1.1) ========== */
 if (tmSuiteMatches(["https://*.oraclegovcloud2.com/admin/log/log_file.jsp*", "https://*.bigmachines.com/admin/log/log_file.jsp*", "https://*.oraclegovcloud2.com/*/admin/log/log_file.jsp*", "https://*.bigmachines.com/*/admin/log/log_file.jsp*"])) {
 (function () {
     'use strict';
+
+    // Feature toggle (managed from general.user.js "CPQ feature toggles"
+    // dialog; shared localStorage store, per site; checked at init only).
+    try {
+        if (JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')['log-viewer'] === false) return;
+    } catch { /* unreadable store = enabled */ }
 
     // e.g. "02 Nov 2026 15:57:57,372 [ERROR]  - message"
     const ENTRY_RE = /^(\d{2} \w{3} \d{4} \d{2}:\d{2}:\d{2},\d{3}) \[(\w+)\]\s*-?\s*(.*)$/;
@@ -6392,10 +6763,16 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/admin/log/log_file.jsp*", "ht
 })();
 }
 
-/* ========== diagnostic-logs-api.user.js (v1.0) ========== */
+/* ========== diagnostic-logs-api.user.js (v1.1) ========== */
 if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com/cpq/rest/v19/errorLog*", "https://*.bigmachines.com/cpq/rest/v19/errorLog*", "https://*.oraclegovcloud2.com/cpq/rest/v19/perfLog*", "https://*.bigmachines.com/cpq/rest/v19/perfLog*", "https://*.oraclegovcloud2.com/cpq/rest/v19/printServerLog*", "https://*.bigmachines.com/cpq/rest/v19/printServerLog*"])) {
 (function () {
     'use strict';
+
+    // Feature toggle (managed from general.user.js "CPQ feature toggles"
+    // dialog; shared localStorage store, per site; checked at init only).
+    try {
+        if (JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')['diagnostic-logs'] === false) return;
+    } catch { /* unreadable store = enabled */ }
 
     const LOG_APIS = ['errorLog', 'perfLog', 'printServerLog'];
     // Only take over the collection pages, not single entries (/<api>/<id>).

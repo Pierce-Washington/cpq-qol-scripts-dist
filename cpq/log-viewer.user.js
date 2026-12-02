@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ Log Viewer
 // @namespace    http://tampermonkey.net
-// @version      1.0
+// @version      1.1
 // @description  Collapsible, filterable view for CPQ debug log pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/admin/log/log_file.jsp*
@@ -18,6 +18,12 @@
 
 (function () {
     'use strict';
+
+    // Feature toggle (managed from general.user.js "CPQ feature toggles"
+    // dialog; shared localStorage store, per site; checked at init only).
+    try {
+        if (JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')['log-viewer'] === false) return;
+    } catch { /* unreadable store = enabled */ }
 
     // e.g. "02 Nov 2026 15:57:57,372 [ERROR]  - message"
     const ENTRY_RE = /^(\d{2} \w{3} \d{4} \d{2}:\d{2}:\d{2},\d{3}) \[(\w+)\]\s*-?\s*(.*)$/;

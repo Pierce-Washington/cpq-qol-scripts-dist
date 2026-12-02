@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ Diagnostic Logs (API)
 // @namespace    http://tampermonkey.net
-// @version      1.0
+// @version      1.1
 // @description  Readable viewer for the CPQ errorLog / perfLog / printServerLog REST APIs
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/cpq/rest/v19/errorLog*
@@ -18,6 +18,12 @@
 
 (function () {
     'use strict';
+
+    // Feature toggle (managed from general.user.js "CPQ feature toggles"
+    // dialog; shared localStorage store, per site; checked at init only).
+    try {
+        if (JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')['diagnostic-logs'] === false) return;
+    } catch { /* unreadable store = enabled */ }
 
     const LOG_APIS = ['errorLog', 'perfLog', 'printServerLog'];
     // Only take over the collection pages, not single entries (/<api>/<id>).
