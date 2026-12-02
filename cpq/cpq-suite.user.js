@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ QoL Suite
 // @namespace    http://tampermonkey.net
-// @version      1.16
+// @version      1.17
 // @description  All CPQ quality-of-life userscripts in one install (generated bundle - do not edit)
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -55,9 +55,9 @@
         });
     }
 
-    console.info('[tm-cpq-suite] v1.16 -', "general.user.js@1.5, admin-quick-links.user.js@1.7, bml-editor.user.js@1.4, log-viewer.user.js@1.1, diagnostic-logs-api.user.js@1.1");
+    console.info('[tm-cpq-suite] v1.17 -', "general.user.js@1.6, admin-quick-links.user.js@1.8, bml-editor.user.js@1.4, log-viewer.user.js@1.1, diagnostic-logs-api.user.js@1.1");
 
-/* ========== general.user.js (v1.5) ========== */
+/* ========== general.user.js (v1.6) ========== */
 if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*", "https://*.oraclegovcloud2.com/*", "https://*.bigmachines.com/ords/r/cx-cpq/administration/*", "https://*.bigmachines.com/*"])) {
 (function () {
     'use strict';
@@ -115,11 +115,11 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             ['menu-list-tools', 'Menu definition import/export'],
             ['bml-quick-edit', 'Config rule BML quick edit links'],
             ['bml-vscode', 'BML → VS Code context (harvests & stash)'],
-            ['rule-bulk-add', 'Rule access bulk add'],
+            ['rule-bulk-add', 'Bulk hiding rule attributes'],
             ['session-tools', 'Session expiry guard & probes'],
             ['quick-links', 'Quick links sidebar (incl. pinned tabs)'],
             ['bml-editor-tools', 'BML editor enhancements (tester, copy)'],
-            ['log-viewer', 'Log viewer (log_file.jsp)'],
+            ['log-viewer', 'Legacy log viewer (log_file.jsp)'],
             ['diagnostic-logs', 'Diagnostic Logs (API) viewer']
         ];
 
@@ -136,9 +136,10 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
                 <div style="padding:12px 16px;font-weight:700;background:#3c455c">CPQ feature toggles</div>
                 <div style="padding:10px 16px;max-height:60vh;overflow-y:auto">
                     <p style="margin:0 0 8px;color:#8a93ab">Per site; changes apply on the next page load.</p>
-                    ${FEATURES.map(([id, label]) => `
+                    ${FEATURES.map(([id, label, defaultOn = true]) => `
                         <label style="display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer">
-                            <input type="checkbox" data-feature="${id}" ${stored[id] !== false ? 'checked' : ''}>
+                            <input type="checkbox" data-feature="${id}" data-default-on="${defaultOn ? 1 : 0}"
+                                ${(stored[id] === undefined ? defaultOn : stored[id] !== false) ? 'checked' : ''}>
                             <span>${label}</span>
                         </label>`).join('')}
                 </div>
@@ -150,7 +151,8 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             const save = () => {
                 const toggles = {};
                 dialog.querySelectorAll('input[data-feature]').forEach(box => {
-                    if (!box.checked) toggles[box.dataset.feature] = false;
+                    // Store only deviations from each feature's default
+                    if (box.checked !== (box.dataset.defaultOn === '1')) toggles[box.dataset.feature] = box.checked;
                 });
                 localStorage.setItem('tmFeatureToggles', JSON.stringify(toggles));
             };
@@ -1541,13 +1543,20 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
                     : /validat/i.test(marker) ? 'validation'
                         : /thenfunction|action/i.test(marker) ? 'action'
                             : /definefunction|condition/i.test(marker) ? 'condition' : '';
-            // Commerce rule editors (page 66) also expose the rule type
-            // (Hiding / Constraint / Validation). The item may hold a code, so
-            // prefer the checked radio's display text.
-            const ruleType = (pageNum && (
-                frameWindow.document.querySelector(`input[name="P${pageNum}_RULE_TYPE"]:checked`)?.dataset.display
-                || readItem(frameWindow, `P${pageNum}_RULE_TYPE`)
-            )) || '';
+            // Commerce rule editors (page 66) expose the rule type as a SELECT
+            // (P66_RULE_TYPE_1: 1=Constraint, 2=Access, 3=Validation,
+            // 9=Filter); prefer the selected option's text, mapping bare codes.
+            let ruleType = '';
+            if (pageNum) {
+                const typeSelect = frameWindow.document.getElementById(`P${pageNum}_RULE_TYPE_1`);
+                ruleType = typeSelect?.selectedOptions?.[0]?.textContent.split(':')[0].trim()
+                    || readItem(frameWindow, `P${pageNum}_RULE_TYPE_1`)
+                    || readItem(frameWindow, `P${pageNum}_RULE_TYPE`)
+                    || '';
+                if (/^\d+$/.test(ruleType)) {
+                    ruleType = { 1: 'Constraint', 2: 'Access', 3: 'Validation', 9: 'Filter' }[ruleType] || ruleType;
+                }
+            }
             // Process/document context lives on the hosting page, not the dialog
             let hostWindow = frameWindow;
             try {
@@ -1614,18 +1623,21 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
 
         // In-dialog banner; optionally with a skip button (skipping cancels
         // this dialog — the parent pump then continues with the next name).
-        function showDialogNotice(text, onSkip, skipLabel) {
+        function showDialogNotice(text, onSkip, skipLabel, isError = false) {
             document.getElementById('tm-rule-access-notice')?.remove();
             const notice = document.createElement('div');
             notice.id = 'tm-rule-access-notice';
-            notice.style.cssText = 'position:sticky;top:0;z-index:9999;padding:8px 12px;background:#b7791f;color:#fff;'
-                + 'font:13px/1.4 system-ui,sans-serif;border-radius:0 0 6px 6px;';
+            // Errors (needs-your-attention pauses) are loud red; the routine
+            // "processing…" banner stays amber.
+            const bg = isError ? '#b00020' : '#b7791f';
+            notice.style.cssText = `position:sticky;top:0;z-index:9999;padding:${isError ? '12px 14px' : '8px 12px'};background:${bg};color:#fff;`
+                + `font:${isError ? '700 14px' : '13px'}/1.4 system-ui,sans-serif;border-radius:0 0 6px 6px;${isError ? 'box-shadow:0 3px 10px rgba(0,0,0,.4);' : ''}`;
             notice.textContent = text;
             if (onSkip) {
                 const skip = document.createElement('button');
                 skip.type = 'button';
                 skip.textContent = skipLabel || 'Skip';
-                skip.style.cssText = 'margin-left:10px;padding:2px 10px;border:none;border-radius:4px;background:#fff;color:#b7791f;font:inherit;font-weight:600;cursor:pointer;';
+                skip.style.cssText = `margin-left:10px;padding:2px 12px;border:none;border-radius:4px;background:#fff;color:${bg};font:inherit;font-weight:700;cursor:pointer;`;
                 skip.addEventListener('click', onSkip);
                 notice.append(skip);
             }
@@ -1732,7 +1744,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
                 const deadline = Date.now() + 15000;
                 while (Date.now() < deadline) {
                     pressEnter();
-                    await sleep(700);
+                    await sleep(400);
                     if (skipRequested) {
                         skipNow();
                         return;
@@ -1754,7 +1766,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
                         sample: container?.innerHTML.slice(0, 800) ?? '(none)'
                     });
                     consume();
-                    showDialogNotice(`⇪ Bulk add: no match found for "${name}" — add it manually (or Cancel), then the next attribute continues automatically.`);
+                    showDialogNotice(`⇪ Bulk add: no match found for "${name}" — add it manually (or Cancel), then the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)', true);
                     return;
                 }
                 const lower = name.toLowerCase();
@@ -1767,10 +1779,10 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
                     // different instruction than a genuine multi-match. The
                     // name is already consumed, so skipping just cancels.
                     if (leaves.length > 12) {
-                        showDialogNotice(`⇪ Bulk add: the filter did not apply for "${name}" — press Enter in the search field, pick the attribute, then Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)');
+                        showDialogNotice(`⇪ Bulk add: the filter did not apply for "${name}" — press Enter in the search field, pick the attribute, then Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)', true);
                         log('filter never applied for', name, `(${leaves.length} leaves rendered)`);
                     } else {
-                        showDialogNotice(`⇪ Bulk add: ${leaves.length} matches for "${name}" — click the correct one and press Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)');
+                        showDialogNotice(`⇪ Bulk add: ${leaves.length} matches for "${name}" — click the correct one and press Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)', true);
                         log('ambiguous leaves for', name, leaves.map(leaf => leaf.textContent.trim().slice(0, 60)).slice(0, 12));
                     }
                     return;
@@ -1790,7 +1802,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
                     || wantOperator.test(document.querySelector(`label[for="${candidate.id}"]`)?.textContent || ''));
                 if (radio && !radio.checked) radio.click();
                 consume();
-                await new Promise(resolve => setTimeout(resolve, 400));
+                await new Promise(resolve => setTimeout(resolve, 250));
                 if (skipRequested) {
                     console.info('[tm-rule-access] skipped', name, 'before Create');
                     cancelDialog();
@@ -1857,6 +1869,11 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
         }
 
         function buildPanel(anchor) {
+            const existing = document.getElementById('tm-bulk-access-panel');
+            if (existing) {
+                statusEl = existing.querySelector('[data-role="status"]');
+                return existing;
+            }
             const panel = document.createElement('div');
             panel.id = 'tm-bulk-access-panel';
             panel.style.cssText = 'position:fixed;top:80px;right:20px;z-index:2147483646;width:300px;padding:12px;'
@@ -1864,7 +1881,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
                 + 'box-shadow:0 4px 18px rgba(0,0,0,.45);font:13px/1.4 system-ui,sans-serif;display:none;';
             panel.innerHTML = `
                 <button type="button" data-act="close" title="Close and stop" style="position:absolute;top:6px;right:8px;background:none;border:none;color:#8a93ab;font-size:15px;cursor:pointer">✕</button>
-                <b>Bulk add rule attributes</b>
+                <b>Bulk add hiding rule attributes</b>
                 <p style="margin:6px 0;color:#8a93ab">One variable name per line. Each is added through the page's own dialog.</p>
                 <textarea rows="7" style="width:100%;box-sizing:border-box;background:#242424;color:#e2e4ee;border:1px solid #505c7c;border-radius:6px;font:12px/1.4 ui-monospace,monospace"></textarea>
                 <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
@@ -1898,9 +1915,33 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             return panel;
         }
 
+        // Bulk add only applies to Access Rules. Verified markup: the rule
+        // type is a SELECT, id/name P66_RULE_TYPE_1 (options 1=Constraint,
+        // 2=Access, 3=Validation, 9=Filter) — not a radio group.
+        function accessRuleSelected() {
+            if (!/\/createrule\b/.test(window.location.pathname)) return false;
+            const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+            try {
+                const itemValue = pageWindow.apex?.item?.('P66_RULE_TYPE_1')?.getValue?.();
+                if (itemValue !== undefined && itemValue !== null && itemValue !== '') {
+                    return String(itemValue) === '2';
+                }
+            } catch { /* fall through to DOM */ }
+            return String(document.getElementById('P66_RULE_TYPE_1')?.value) === '2';
+        }
+
         function ensureButton() {
             const addAccess = document.getElementById('addAccess');
-            if (!addAccess || document.getElementById('tm-bulk-access')) return;
+            const existing = document.getElementById('tm-bulk-access');
+            if (!addAccess || !accessRuleSelected()) {
+                if (existing) {
+                    existing.remove();
+                    const panel = document.getElementById('tm-bulk-access-panel');
+                    if (panel) panel.style.display = 'none';
+                }
+                return;
+            }
+            if (existing) return;
             const button = document.createElement('button');
             button.type = 'button';
             button.id = 'tm-bulk-access';
@@ -1912,6 +1953,15 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             });
             addAccess.after(button);
         }
+
+        document.addEventListener('change', event => {
+            if (event.target?.name === 'P66_RULE_TYPE' || event.target?.id?.startsWith?.('P66_RULE_TYPE')) ensureButton();
+        }, true);
+        // Styled select widgets may fire click (not change) on the visible
+        // control — re-evaluate shortly after any click in the field container
+        document.addEventListener('click', event => {
+            if (event.target?.closest?.('[id^="P66_RULE_TYPE"]')) setTimeout(ensureButton, 150);
+        }, true);
 
         const observer = new MutationObserver(ensureButton);
         const start = () => {
@@ -2616,7 +2666,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
 })();
 }
 
-/* ========== admin-quick-links.user.js (v1.7) ========== */
+/* ========== admin-quick-links.user.js (v1.8) ========== */
 if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*", "https://*.oraclegovcloud2.com/*", "https://*.bigmachines.com/ords/r/cx-cpq/administration/*", "https://*.bigmachines.com/*"])) {
 (function () {
     'use strict';
@@ -3220,18 +3270,13 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
         <button id="tm-sidebar-toggle">◀</button>
         <div class="tm-sidebar-header">Quick Links</div>
         <div class="tm-sidebar-content">
-            <section class="tm-section" data-section="pins">
-                <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Pinned</button>
-                <div class="tm-section-body">
-                    <div class="tm-empty-message">Nothing pinned yet — use 📌 on any link.</div>
-                    <ul id="tm-pinned-list" class="tm-tree"></ul>
-                </div>
-            </section>
+            <div class="tm-toolbar" style="padding:8px 10px;border-bottom:1px solid var(--tm-line)">
+                <input type="search" id="tm-global-search" class="tm-search-input" placeholder="Search all links...">
+            </div>
             <section class="tm-section" data-section="admin">
                 <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Admin</button>
                 <div class="tm-section-body">
                     <div class="tm-toolbar">
-                        <input type="search" id="tm-admin-search" class="tm-search-input" placeholder="Search admin links...">
                         <button type="button" id="tm-add-link" class="tm-tree-action" title="Add custom link" aria-label="Add custom link">+</button>
                     </div>
                     <form id="tm-custom-form" class="tm-custom-form" hidden>
@@ -3255,11 +3300,17 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
                 <div class="tm-section-body">
                     <div class="tm-empty-message">No data yet.  Visit a configuration detail page (config-detail-.*) to discover quick links.</div>
                     <div class="tm-toolbar">
-                        <input type="search" id="tm-search" class="tm-search-input" placeholder="Search name or var...">
                         <button type="button" id="tm-expand-all" class="tm-tree-action" title="Expand all">⊞</button>
                         <button type="button" id="tm-collapse-all" class="tm-tree-action" title="Collapse all">⊟</button>
                     </div>
                     <ul id="tm-tree" class="tm-tree"></ul>
+                </div>
+            </section>
+            <section class="tm-section" data-section="pins">
+                <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Pinned</button>
+                <div class="tm-section-body">
+                    <div class="tm-empty-message">Nothing pinned yet — use 📌 on any link.</div>
+                    <ul id="tm-pinned-list" class="tm-tree"></ul>
                 </div>
             </section>
         </div>
@@ -3291,9 +3342,10 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
     // 4. Element and logic wiring.
     const toggleBtn = sidebar.querySelector('#tm-sidebar-toggle');
     const treeContainer = sidebar.querySelector('#tm-tree');
-    const searchInput = sidebar.querySelector('#tm-search');
+    // One global search box filters every section (admin, process, config, pinned)
+    const searchInput = sidebar.querySelector('#tm-global-search');
     const adminLinksContainer = sidebar.querySelector('#tm-admin-links');
-    const adminSearchInput = sidebar.querySelector('#tm-admin-search');
+    const adminSearchInput = searchInput;
     const processLinksContainer = sidebar.querySelector('#tm-process-links');
 
     sidebar.querySelector('[data-section="config"]').classList.toggle('tm-empty', !CONFIG_DIR.children?.length);
@@ -3624,6 +3676,7 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
         ],
         'Logs': [
             ['Administration Logs', '/cpq/adminaudit/view_admin_logs.jsp'],
+            ['BM Log File (legacy)', '/cpq/admin/log/log_file.jsp?fileName=bm.log'],
             ['Diagnostic Logs', '/fscmUI/redwood/cx-cpq/application/container/diagnostic-logs'],
             ['Diagnostic Logs (API)', '/cpq/rest/v19/errorLog?limit=50&orderby=logTime:desc'],
             ['Error Logs', '/cpq/admin/log/edit_logging_properties.jsp'],
@@ -4305,6 +4358,42 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
 
     searchInput.addEventListener('input', applyConfigFilter);
 
+    // The global box also filters the process and pinned sections, and pops
+    // sections open while a query is active (restoring saved state on clear).
+    function applyPinnedFilter() {
+        const query = searchInput.value.trim().toLowerCase();
+        sidebar.querySelectorAll('#tm-pinned-list > li').forEach(li =>
+            li.classList.toggle('tm-hidden', !!query && !(li.dataset.search || '').includes(query)));
+    }
+
+    function applyProcessFilter() {
+        const query = searchInput.value.trim().toLowerCase();
+        processLinksContainer.querySelectorAll(':scope > li[data-process-id]').forEach(groupLi => {
+            const name = (groupLi.querySelector('.tm-group-label')?.textContent || '').toLowerCase();
+            const groupMatch = !!query && name.includes(query);
+            let anyVisible = false;
+            groupLi.querySelectorAll(':scope > ul > li').forEach(li => {
+                const selfMatch = !!query && li.textContent.toLowerCase().includes(query);
+                const visible = !query || groupMatch || selfMatch;
+                li.classList.toggle('tm-hidden', !visible);
+                if (visible) anyVisible = true;
+            });
+            groupLi.classList.toggle('tm-hidden', !!query && !(anyVisible || groupMatch));
+            if (query) groupLi.classList.remove('collapsed');
+            else groupLi.classList.toggle('collapsed', !expandedProcesses.has(groupLi.dataset.processId));
+        });
+    }
+
+    searchInput.addEventListener('input', () => {
+        applyProcessFilter();
+        applyPinnedFilter();
+        const query = searchInput.value.trim();
+        sidebar.querySelectorAll('.tm-section').forEach(section => {
+            if (query) section.classList.remove('collapsed');
+            else section.classList.toggle('collapsed', !!sectionState[section.dataset.section]);
+        });
+    });
+
     sidebar.querySelector('#tm-expand-all').addEventListener('click', () => {
         treeContainer.querySelectorAll('li').forEach(li => li.classList.remove('collapsed'));
     });
@@ -4321,26 +4410,18 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
         return Math.max(0, Math.min(window.innerHeight - toggleBtn.offsetHeight, top));
     }
 
-    // Error-log tab rides along under the (draggable) sidebar toggle.
-    // log-viewer.user.js auto-loads the file named in tmLastLogFile (shared via
-    // localStorage) when it sees the empty GET template, defaulting to bm.log.
+    // Log tab rides along under the (draggable) sidebar toggle.
     const errorLogBtn = document.createElement('button');
     errorLogBtn.type = 'button';
     errorLogBtn.id = 'tm-error-log-btn';
     errorLogBtn.textContent = '📜';
-    function lastLogFile() {
-        return localStorage.getItem('tmLastLogFile') || 'bm.log';
-    }
-    function refreshErrorLogTitle() {
-        const label = `Open ${lastLogFile()} in a new tab`;
-        errorLogBtn.title = label;
-        errorLogBtn.setAttribute('aria-label', label);
-    }
-    refreshErrorLogTitle();
-    errorLogBtn.addEventListener('mouseenter', refreshErrorLogTitle);
+    // Opens the Diagnostic Logs (API) viewer — it superseded the legacy
+    // log_file.jsp viewer (which is now a default-off feature toggle; its
+    // page only renders via the viewer's POST, so linking it raw is useless).
+    errorLogBtn.title = 'Open Diagnostic Logs (API) in a new tab';
+    errorLogBtn.setAttribute('aria-label', errorLogBtn.title);
     errorLogBtn.addEventListener('click', () => {
-        // Same call the log viewer makes to refresh: log_file.jsp fails without a fileName
-        window.open(`/cpq/admin/log/log_file.jsp?fileName=${encodeURIComponent(lastLogFile())}`, '_blank');
+        window.open('/cpq/rest/v19/errorLog?limit=50&orderby=logTime:desc', '_blank');
     });
     sidebar.appendChild(errorLogBtn);
 

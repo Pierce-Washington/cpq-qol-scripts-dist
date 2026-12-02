@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ Admin Quick Links
 // @namespace    http://tampermonkey.net
-// @version      1.7
+// @version      1.8
 // @description  Provides quick access to known configuration pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -618,18 +618,13 @@
         <button id="tm-sidebar-toggle">◀</button>
         <div class="tm-sidebar-header">Quick Links</div>
         <div class="tm-sidebar-content">
-            <section class="tm-section" data-section="pins">
-                <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Pinned</button>
-                <div class="tm-section-body">
-                    <div class="tm-empty-message">Nothing pinned yet — use 📌 on any link.</div>
-                    <ul id="tm-pinned-list" class="tm-tree"></ul>
-                </div>
-            </section>
+            <div class="tm-toolbar" style="padding:8px 10px;border-bottom:1px solid var(--tm-line)">
+                <input type="search" id="tm-global-search" class="tm-search-input" placeholder="Search all links...">
+            </div>
             <section class="tm-section" data-section="admin">
                 <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Admin</button>
                 <div class="tm-section-body">
                     <div class="tm-toolbar">
-                        <input type="search" id="tm-admin-search" class="tm-search-input" placeholder="Search admin links...">
                         <button type="button" id="tm-add-link" class="tm-tree-action" title="Add custom link" aria-label="Add custom link">+</button>
                     </div>
                     <form id="tm-custom-form" class="tm-custom-form" hidden>
@@ -653,11 +648,17 @@
                 <div class="tm-section-body">
                     <div class="tm-empty-message">No data yet.  Visit a configuration detail page (config-detail-.*) to discover quick links.</div>
                     <div class="tm-toolbar">
-                        <input type="search" id="tm-search" class="tm-search-input" placeholder="Search name or var...">
                         <button type="button" id="tm-expand-all" class="tm-tree-action" title="Expand all">⊞</button>
                         <button type="button" id="tm-collapse-all" class="tm-tree-action" title="Collapse all">⊟</button>
                     </div>
                     <ul id="tm-tree" class="tm-tree"></ul>
+                </div>
+            </section>
+            <section class="tm-section" data-section="pins">
+                <button type="button" class="tm-section-header"><span class="tm-section-caret">▶</span>Pinned</button>
+                <div class="tm-section-body">
+                    <div class="tm-empty-message">Nothing pinned yet — use 📌 on any link.</div>
+                    <ul id="tm-pinned-list" class="tm-tree"></ul>
                 </div>
             </section>
         </div>
@@ -689,9 +690,10 @@
     // 4. Element and logic wiring.
     const toggleBtn = sidebar.querySelector('#tm-sidebar-toggle');
     const treeContainer = sidebar.querySelector('#tm-tree');
-    const searchInput = sidebar.querySelector('#tm-search');
+    // One global search box filters every section (admin, process, config, pinned)
+    const searchInput = sidebar.querySelector('#tm-global-search');
     const adminLinksContainer = sidebar.querySelector('#tm-admin-links');
-    const adminSearchInput = sidebar.querySelector('#tm-admin-search');
+    const adminSearchInput = searchInput;
     const processLinksContainer = sidebar.querySelector('#tm-process-links');
 
     sidebar.querySelector('[data-section="config"]').classList.toggle('tm-empty', !CONFIG_DIR.children?.length);
@@ -1022,6 +1024,7 @@
         ],
         'Logs': [
             ['Administration Logs', '/cpq/adminaudit/view_admin_logs.jsp'],
+            ['BM Log File (legacy)', '/cpq/admin/log/log_file.jsp?fileName=bm.log'],
             ['Diagnostic Logs', '/fscmUI/redwood/cx-cpq/application/container/diagnostic-logs'],
             ['Diagnostic Logs (API)', '/cpq/rest/v19/errorLog?limit=50&orderby=logTime:desc'],
             ['Error Logs', '/cpq/admin/log/edit_logging_properties.jsp'],
@@ -1703,6 +1706,42 @@
 
     searchInput.addEventListener('input', applyConfigFilter);
 
+    // The global box also filters the process and pinned sections, and pops
+    // sections open while a query is active (restoring saved state on clear).
+    function applyPinnedFilter() {
+        const query = searchInput.value.trim().toLowerCase();
+        sidebar.querySelectorAll('#tm-pinned-list > li').forEach(li =>
+            li.classList.toggle('tm-hidden', !!query && !(li.dataset.search || '').includes(query)));
+    }
+
+    function applyProcessFilter() {
+        const query = searchInput.value.trim().toLowerCase();
+        processLinksContainer.querySelectorAll(':scope > li[data-process-id]').forEach(groupLi => {
+            const name = (groupLi.querySelector('.tm-group-label')?.textContent || '').toLowerCase();
+            const groupMatch = !!query && name.includes(query);
+            let anyVisible = false;
+            groupLi.querySelectorAll(':scope > ul > li').forEach(li => {
+                const selfMatch = !!query && li.textContent.toLowerCase().includes(query);
+                const visible = !query || groupMatch || selfMatch;
+                li.classList.toggle('tm-hidden', !visible);
+                if (visible) anyVisible = true;
+            });
+            groupLi.classList.toggle('tm-hidden', !!query && !(anyVisible || groupMatch));
+            if (query) groupLi.classList.remove('collapsed');
+            else groupLi.classList.toggle('collapsed', !expandedProcesses.has(groupLi.dataset.processId));
+        });
+    }
+
+    searchInput.addEventListener('input', () => {
+        applyProcessFilter();
+        applyPinnedFilter();
+        const query = searchInput.value.trim();
+        sidebar.querySelectorAll('.tm-section').forEach(section => {
+            if (query) section.classList.remove('collapsed');
+            else section.classList.toggle('collapsed', !!sectionState[section.dataset.section]);
+        });
+    });
+
     sidebar.querySelector('#tm-expand-all').addEventListener('click', () => {
         treeContainer.querySelectorAll('li').forEach(li => li.classList.remove('collapsed'));
     });
@@ -1719,26 +1758,18 @@
         return Math.max(0, Math.min(window.innerHeight - toggleBtn.offsetHeight, top));
     }
 
-    // Error-log tab rides along under the (draggable) sidebar toggle.
-    // log-viewer.user.js auto-loads the file named in tmLastLogFile (shared via
-    // localStorage) when it sees the empty GET template, defaulting to bm.log.
+    // Log tab rides along under the (draggable) sidebar toggle.
     const errorLogBtn = document.createElement('button');
     errorLogBtn.type = 'button';
     errorLogBtn.id = 'tm-error-log-btn';
     errorLogBtn.textContent = '📜';
-    function lastLogFile() {
-        return localStorage.getItem('tmLastLogFile') || 'bm.log';
-    }
-    function refreshErrorLogTitle() {
-        const label = `Open ${lastLogFile()} in a new tab`;
-        errorLogBtn.title = label;
-        errorLogBtn.setAttribute('aria-label', label);
-    }
-    refreshErrorLogTitle();
-    errorLogBtn.addEventListener('mouseenter', refreshErrorLogTitle);
+    // Opens the Diagnostic Logs (API) viewer — it superseded the legacy
+    // log_file.jsp viewer (which is now a default-off feature toggle; its
+    // page only renders via the viewer's POST, so linking it raw is useless).
+    errorLogBtn.title = 'Open Diagnostic Logs (API) in a new tab';
+    errorLogBtn.setAttribute('aria-label', errorLogBtn.title);
     errorLogBtn.addEventListener('click', () => {
-        // Same call the log viewer makes to refresh: log_file.jsp fails without a fileName
-        window.open(`/cpq/admin/log/log_file.jsp?fileName=${encodeURIComponent(lastLogFile())}`, '_blank');
+        window.open('/cpq/rest/v19/errorLog?limit=50&orderby=logTime:desc', '_blank');
     });
     sidebar.appendChild(errorLogBtn);
 

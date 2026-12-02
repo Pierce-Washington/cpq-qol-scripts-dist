@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ General Improvements
 // @namespace    http://tampermonkey.net
-// @version      1.5
+// @version      1.6
 // @description  General CPQ quality of life tweaks
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -75,11 +75,11 @@
             ['menu-list-tools', 'Menu definition import/export'],
             ['bml-quick-edit', 'Config rule BML quick edit links'],
             ['bml-vscode', 'BML → VS Code context (harvests & stash)'],
-            ['rule-bulk-add', 'Rule access bulk add'],
+            ['rule-bulk-add', 'Bulk hiding rule attributes'],
             ['session-tools', 'Session expiry guard & probes'],
             ['quick-links', 'Quick links sidebar (incl. pinned tabs)'],
             ['bml-editor-tools', 'BML editor enhancements (tester, copy)'],
-            ['log-viewer', 'Log viewer (log_file.jsp)'],
+            ['log-viewer', 'Legacy log viewer (log_file.jsp)'],
             ['diagnostic-logs', 'Diagnostic Logs (API) viewer']
         ];
 
@@ -96,9 +96,10 @@
                 <div style="padding:12px 16px;font-weight:700;background:#3c455c">CPQ feature toggles</div>
                 <div style="padding:10px 16px;max-height:60vh;overflow-y:auto">
                     <p style="margin:0 0 8px;color:#8a93ab">Per site; changes apply on the next page load.</p>
-                    ${FEATURES.map(([id, label]) => `
+                    ${FEATURES.map(([id, label, defaultOn = true]) => `
                         <label style="display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer">
-                            <input type="checkbox" data-feature="${id}" ${stored[id] !== false ? 'checked' : ''}>
+                            <input type="checkbox" data-feature="${id}" data-default-on="${defaultOn ? 1 : 0}"
+                                ${(stored[id] === undefined ? defaultOn : stored[id] !== false) ? 'checked' : ''}>
                             <span>${label}</span>
                         </label>`).join('')}
                 </div>
@@ -110,7 +111,8 @@
             const save = () => {
                 const toggles = {};
                 dialog.querySelectorAll('input[data-feature]').forEach(box => {
-                    if (!box.checked) toggles[box.dataset.feature] = false;
+                    // Store only deviations from each feature's default
+                    if (box.checked !== (box.dataset.defaultOn === '1')) toggles[box.dataset.feature] = box.checked;
                 });
                 localStorage.setItem('tmFeatureToggles', JSON.stringify(toggles));
             };
@@ -1501,13 +1503,20 @@
                     : /validat/i.test(marker) ? 'validation'
                         : /thenfunction|action/i.test(marker) ? 'action'
                             : /definefunction|condition/i.test(marker) ? 'condition' : '';
-            // Commerce rule editors (page 66) also expose the rule type
-            // (Hiding / Constraint / Validation). The item may hold a code, so
-            // prefer the checked radio's display text.
-            const ruleType = (pageNum && (
-                frameWindow.document.querySelector(`input[name="P${pageNum}_RULE_TYPE"]:checked`)?.dataset.display
-                || readItem(frameWindow, `P${pageNum}_RULE_TYPE`)
-            )) || '';
+            // Commerce rule editors (page 66) expose the rule type as a SELECT
+            // (P66_RULE_TYPE_1: 1=Constraint, 2=Access, 3=Validation,
+            // 9=Filter); prefer the selected option's text, mapping bare codes.
+            let ruleType = '';
+            if (pageNum) {
+                const typeSelect = frameWindow.document.getElementById(`P${pageNum}_RULE_TYPE_1`);
+                ruleType = typeSelect?.selectedOptions?.[0]?.textContent.split(':')[0].trim()
+                    || readItem(frameWindow, `P${pageNum}_RULE_TYPE_1`)
+                    || readItem(frameWindow, `P${pageNum}_RULE_TYPE`)
+                    || '';
+                if (/^\d+$/.test(ruleType)) {
+                    ruleType = { 1: 'Constraint', 2: 'Access', 3: 'Validation', 9: 'Filter' }[ruleType] || ruleType;
+                }
+            }
             // Process/document context lives on the hosting page, not the dialog
             let hostWindow = frameWindow;
             try {
@@ -1574,18 +1583,21 @@
 
         // In-dialog banner; optionally with a skip button (skipping cancels
         // this dialog — the parent pump then continues with the next name).
-        function showDialogNotice(text, onSkip, skipLabel) {
+        function showDialogNotice(text, onSkip, skipLabel, isError = false) {
             document.getElementById('tm-rule-access-notice')?.remove();
             const notice = document.createElement('div');
             notice.id = 'tm-rule-access-notice';
-            notice.style.cssText = 'position:sticky;top:0;z-index:9999;padding:8px 12px;background:#b7791f;color:#fff;'
-                + 'font:13px/1.4 system-ui,sans-serif;border-radius:0 0 6px 6px;';
+            // Errors (needs-your-attention pauses) are loud red; the routine
+            // "processing…" banner stays amber.
+            const bg = isError ? '#b00020' : '#b7791f';
+            notice.style.cssText = `position:sticky;top:0;z-index:9999;padding:${isError ? '12px 14px' : '8px 12px'};background:${bg};color:#fff;`
+                + `font:${isError ? '700 14px' : '13px'}/1.4 system-ui,sans-serif;border-radius:0 0 6px 6px;${isError ? 'box-shadow:0 3px 10px rgba(0,0,0,.4);' : ''}`;
             notice.textContent = text;
             if (onSkip) {
                 const skip = document.createElement('button');
                 skip.type = 'button';
                 skip.textContent = skipLabel || 'Skip';
-                skip.style.cssText = 'margin-left:10px;padding:2px 10px;border:none;border-radius:4px;background:#fff;color:#b7791f;font:inherit;font-weight:600;cursor:pointer;';
+                skip.style.cssText = `margin-left:10px;padding:2px 12px;border:none;border-radius:4px;background:#fff;color:${bg};font:inherit;font-weight:700;cursor:pointer;`;
                 skip.addEventListener('click', onSkip);
                 notice.append(skip);
             }
@@ -1692,7 +1704,7 @@
                 const deadline = Date.now() + 15000;
                 while (Date.now() < deadline) {
                     pressEnter();
-                    await sleep(700);
+                    await sleep(400);
                     if (skipRequested) {
                         skipNow();
                         return;
@@ -1714,7 +1726,7 @@
                         sample: container?.innerHTML.slice(0, 800) ?? '(none)'
                     });
                     consume();
-                    showDialogNotice(`⇪ Bulk add: no match found for "${name}" — add it manually (or Cancel), then the next attribute continues automatically.`);
+                    showDialogNotice(`⇪ Bulk add: no match found for "${name}" — add it manually (or Cancel), then the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)', true);
                     return;
                 }
                 const lower = name.toLowerCase();
@@ -1727,10 +1739,10 @@
                     // different instruction than a genuine multi-match. The
                     // name is already consumed, so skipping just cancels.
                     if (leaves.length > 12) {
-                        showDialogNotice(`⇪ Bulk add: the filter did not apply for "${name}" — press Enter in the search field, pick the attribute, then Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)');
+                        showDialogNotice(`⇪ Bulk add: the filter did not apply for "${name}" — press Enter in the search field, pick the attribute, then Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)', true);
                         log('filter never applied for', name, `(${leaves.length} leaves rendered)`);
                     } else {
-                        showDialogNotice(`⇪ Bulk add: ${leaves.length} matches for "${name}" — click the correct one and press Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)');
+                        showDialogNotice(`⇪ Bulk add: ${leaves.length} matches for "${name}" — click the correct one and press Create; the next attribute continues automatically.`, cancelDialog, 'Skip (cancel)', true);
                         log('ambiguous leaves for', name, leaves.map(leaf => leaf.textContent.trim().slice(0, 60)).slice(0, 12));
                     }
                     return;
@@ -1750,7 +1762,7 @@
                     || wantOperator.test(document.querySelector(`label[for="${candidate.id}"]`)?.textContent || ''));
                 if (radio && !radio.checked) radio.click();
                 consume();
-                await new Promise(resolve => setTimeout(resolve, 400));
+                await new Promise(resolve => setTimeout(resolve, 250));
                 if (skipRequested) {
                     console.info('[tm-rule-access] skipped', name, 'before Create');
                     cancelDialog();
@@ -1817,6 +1829,11 @@
         }
 
         function buildPanel(anchor) {
+            const existing = document.getElementById('tm-bulk-access-panel');
+            if (existing) {
+                statusEl = existing.querySelector('[data-role="status"]');
+                return existing;
+            }
             const panel = document.createElement('div');
             panel.id = 'tm-bulk-access-panel';
             panel.style.cssText = 'position:fixed;top:80px;right:20px;z-index:2147483646;width:300px;padding:12px;'
@@ -1824,7 +1841,7 @@
                 + 'box-shadow:0 4px 18px rgba(0,0,0,.45);font:13px/1.4 system-ui,sans-serif;display:none;';
             panel.innerHTML = `
                 <button type="button" data-act="close" title="Close and stop" style="position:absolute;top:6px;right:8px;background:none;border:none;color:#8a93ab;font-size:15px;cursor:pointer">✕</button>
-                <b>Bulk add rule attributes</b>
+                <b>Bulk add hiding rule attributes</b>
                 <p style="margin:6px 0;color:#8a93ab">One variable name per line. Each is added through the page's own dialog.</p>
                 <textarea rows="7" style="width:100%;box-sizing:border-box;background:#242424;color:#e2e4ee;border:1px solid #505c7c;border-radius:6px;font:12px/1.4 ui-monospace,monospace"></textarea>
                 <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
@@ -1858,9 +1875,33 @@
             return panel;
         }
 
+        // Bulk add only applies to Access Rules. Verified markup: the rule
+        // type is a SELECT, id/name P66_RULE_TYPE_1 (options 1=Constraint,
+        // 2=Access, 3=Validation, 9=Filter) — not a radio group.
+        function accessRuleSelected() {
+            if (!/\/createrule\b/.test(window.location.pathname)) return false;
+            const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+            try {
+                const itemValue = pageWindow.apex?.item?.('P66_RULE_TYPE_1')?.getValue?.();
+                if (itemValue !== undefined && itemValue !== null && itemValue !== '') {
+                    return String(itemValue) === '2';
+                }
+            } catch { /* fall through to DOM */ }
+            return String(document.getElementById('P66_RULE_TYPE_1')?.value) === '2';
+        }
+
         function ensureButton() {
             const addAccess = document.getElementById('addAccess');
-            if (!addAccess || document.getElementById('tm-bulk-access')) return;
+            const existing = document.getElementById('tm-bulk-access');
+            if (!addAccess || !accessRuleSelected()) {
+                if (existing) {
+                    existing.remove();
+                    const panel = document.getElementById('tm-bulk-access-panel');
+                    if (panel) panel.style.display = 'none';
+                }
+                return;
+            }
+            if (existing) return;
             const button = document.createElement('button');
             button.type = 'button';
             button.id = 'tm-bulk-access';
@@ -1872,6 +1913,15 @@
             });
             addAccess.after(button);
         }
+
+        document.addEventListener('change', event => {
+            if (event.target?.name === 'P66_RULE_TYPE' || event.target?.id?.startsWith?.('P66_RULE_TYPE')) ensureButton();
+        }, true);
+        // Styled select widgets may fire click (not change) on the visible
+        // control — re-evaluate shortly after any click in the field container
+        document.addEventListener('click', event => {
+            if (event.target?.closest?.('[id^="P66_RULE_TYPE"]')) setTimeout(ensureButton, 150);
+        }, true);
 
         const observer = new MutationObserver(ensureButton);
         const start = () => {
