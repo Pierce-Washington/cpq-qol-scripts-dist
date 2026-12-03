@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ General Improvements
 // @namespace    http://tampermonkey.net
-// @version      1.6
+// @version      1.7
 // @description  General CPQ quality of life tweaks
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -78,6 +78,8 @@
             ['rule-bulk-add', 'Bulk hiding rule attributes'],
             ['session-tools', 'Session expiry guard & probes'],
             ['quick-links', 'Quick links sidebar (incl. pinned tabs)'],
+            ['help-tab', 'CPQ help (?) side tab'],
+            ['oracle-docs-tab', 'Oracle CPQ docs (O) side tab'],
             ['bml-editor-tools', 'BML editor enhancements (tester, copy)'],
             ['log-viewer', 'Legacy log viewer (log_file.jsp)'],
             ['diagnostic-logs', 'Diagnostic Logs (API) viewer']

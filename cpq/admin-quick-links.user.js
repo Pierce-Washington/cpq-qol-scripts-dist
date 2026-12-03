@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ Admin Quick Links
 // @namespace    http://tampermonkey.net
-// @version      1.8
+// @version      1.9
 // @description  Provides quick access to known configuration pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -281,10 +281,10 @@
         /* Toggle button */
         #tm-sidebar-toggle {
             position: absolute;
-            left: -40px;
+            left: -32px;
             top: 20px;
-            width: 40px;
-            height: 40px;
+            width: 32px;
+            height: 32px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -302,11 +302,11 @@
         #tm-sidebar-toggle.dragging { cursor: grabbing; }
 
         /* Error-log + session-refresh popup tabs, pinned under the sidebar toggle */
-        #tm-error-log-btn, #tm-session-refresh-btn {
+        #tm-error-log-btn, #tm-session-refresh-btn, #tm-help-btn, #tm-oracle-docs-btn {
             position: absolute;
-            left: -32px;
-            width: 32px;
-            height: 32px;
+            left: -26px;
+            width: 26px;
+            height: 26px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -316,18 +316,18 @@
             border-right: none;
             border-radius: 10px 0 0 10px;
             box-shadow: -3px 3px 10px var(--tm-shadow);
-            font-size: 15px;
+            font-size: 12px;
             cursor: pointer;
             user-select: none;
         }
-        #tm-error-log-btn:hover, #tm-session-refresh-btn:hover { background: var(--tm-accent); }
+        #tm-error-log-btn:hover, #tm-session-refresh-btn:hover, #tm-help-btn:hover, #tm-oracle-docs-btn:hover { background: var(--tm-accent); }
 
         /* Pinned favorite tabs, stacked under the error-log tab */
         .tm-fav-pin {
             position: absolute;
-            left: -32px;
-            width: 32px;
-            height: 32px;
+            left: -26px;
+            width: 26px;
+            height: 26px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -1831,6 +1831,34 @@
     });
     sidebar.appendChild(sessionRefreshBtn);
 
+    function sideTabEnabled(id) {
+        try { return JSON.parse(localStorage.getItem('tmFeatureToggles') || '{}')[id] !== false; } catch { return true; }
+    }
+
+    // CPQ documentation tab
+    const helpBtn = document.createElement('a');
+    helpBtn.id = 'tm-help-btn';
+    helpBtn.textContent = '?';
+    helpBtn.href = 'https://help-cxsales.oraclecloud.com/cpq/';
+    helpBtn.target = '_blank';
+    helpBtn.rel = 'noopener';
+    helpBtn.title = 'Open CPQ documentation in a new tab';
+    helpBtn.setAttribute('aria-label', helpBtn.title);
+    helpBtn.style.cssText = 'text-decoration:none;font-weight:700;';
+    if (sideTabEnabled('help-tab')) sidebar.appendChild(helpBtn);
+
+    // Oracle CPQ reference docs tab (the Oracle red "O")
+    const oracleDocsBtn = document.createElement('a');
+    oracleDocsBtn.id = 'tm-oracle-docs-btn';
+    oracleDocsBtn.href = 'https://docs.oracle.com/en/cloud/saas/configure-price-quote/index.html';
+    oracleDocsBtn.target = '_blank';
+    oracleDocsBtn.rel = 'noopener';
+    oracleDocsBtn.title = 'Open Oracle CPQ reference docs in a new tab';
+    oracleDocsBtn.setAttribute('aria-label', oracleDocsBtn.title);
+    oracleDocsBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="16" height="16" aria-hidden="true">'
+        + '<path fill="#C74634" fill-rule="evenodd" d="M31.722 11C39.056 11 45 16.818 45 23.995 45 31.182 39.056 37 31.722 37l-15.44-.006C8.948 36.994 3 31.179 3 23.995 3 16.818 8.948 11 16.282 11h15.44zm-.35 4.585H16.628c-4.749 0-8.6 3.765-8.6 8.41 0 4.652 3.851 8.42 8.6 8.42h14.746c4.749 0 8.603-3.768 8.603-8.42 0-4.645-3.854-8.41-8.603-8.41z"/></svg>';
+    if (sideTabEnabled('oracle-docs-tab')) sidebar.appendChild(oracleDocsBtn);
+
     // Pinned favorites render as colored tabs stacked below the error-log tab.
     // The glyph is the link's first letter; the full path is in the tooltip.
     function pinTextColor(hex) {
@@ -1991,15 +2019,23 @@
     function positionErrorLogBtn() {
         let top = toggleBtn.offsetTop + toggleBtn.offsetHeight + 6;
         errorLogBtn.style.top = `${top}px`;
-        top += (errorLogBtn.offsetHeight || 32) + 4;
+        top += (errorLogBtn.offsetHeight || 26) + 4;
         sessionRefreshBtn.style.top = `${top}px`;
-        top += (sessionRefreshBtn.offsetHeight || 32) + 4;
-        // Auto-scale: shrink pin tabs (32px → down to 18px) so the whole
-        // stack fits the viewport as the pin count grows.
+        top += (sessionRefreshBtn.offsetHeight || 26) + 4;
+        if (helpBtn.isConnected) {
+            helpBtn.style.top = `${top}px`;
+            top += (helpBtn.offsetHeight || 26) + 4;
+        }
+        if (oracleDocsBtn.isConnected) {
+            oracleDocsBtn.style.top = `${top}px`;
+            top += (oracleDocsBtn.offsetHeight || 26) + 4;
+        }
+        // Auto-scale: shrink pin tabs so the whole
+        // stack fits the viewport as the pin count grows (base 26px, floor 16px).
         const pins = [...sidebar.querySelectorAll('.tm-fav-pin')];
         if (!pins.length) return;
         const available = window.innerHeight - top - 10;
-        const size = Math.max(18, Math.min(32, Math.floor(available / pins.length) - 4));
+        const size = Math.max(16, Math.min(26, Math.floor(available / pins.length) - 4));
         pins.forEach(tab => {
             tab.style.width = `${size}px`;
             tab.style.height = `${size}px`;
