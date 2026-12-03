@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ QoL Suite
 // @namespace    http://tampermonkey.net
-// @version      1.18
+// @version      1.19
 // @description  All CPQ quality-of-life userscripts in one install (generated bundle - do not edit)
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -55,7 +55,7 @@
         });
     }
 
-    console.info('[tm-cpq-suite] v1.18 -', "general.user.js@1.7, admin-quick-links.user.js@1.9, bml-editor.user.js@1.4, log-viewer.user.js@1.1, diagnostic-logs-api.user.js@1.1");
+    console.info('[tm-cpq-suite] v1.19 -', "general.user.js@1.7, admin-quick-links.user.js@2.0, bml-editor.user.js@1.4, log-viewer.user.js@1.1, diagnostic-logs-api.user.js@1.1");
 
 /* ========== general.user.js (v1.7) ========== */
 if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*", "https://*.oraclegovcloud2.com/*", "https://*.bigmachines.com/ords/r/cx-cpq/administration/*", "https://*.bigmachines.com/*"])) {
@@ -2668,7 +2668,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
 })();
 }
 
-/* ========== admin-quick-links.user.js (v1.9) ========== */
+/* ========== admin-quick-links.user.js (v2.0) ========== */
 if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*", "https://*.oraclegovcloud2.com/*", "https://*.bigmachines.com/ords/r/cx-cpq/administration/*", "https://*.bigmachines.com/*"])) {
 (function () {
     'use strict';
@@ -4025,8 +4025,7 @@ if (window.self === window.top && tmSuiteMatches(["https://*.oraclegovcloud2.com
                 ? editCustomLink(text)
                 : renameStandardLink(key, text)));
 
-            linkRow.append(a, fav, edit);
-            if (isFavorites) linkRow.append(makePinControls(key, { kind: 'admin' }));
+            linkRow.append(a, fav, edit, makePinControls(key, { kind: 'admin' }));
             if (category === CUSTOM_GROUP) {
                 const remove = document.createElement('button');
                 remove.type = 'button';

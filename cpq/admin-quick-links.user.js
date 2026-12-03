@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ Admin Quick Links
 // @namespace    http://tampermonkey.net
-// @version      1.9
+// @version      2.0
 // @description  Provides quick access to known configuration pages
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -1371,8 +1371,7 @@
                 ? editCustomLink(text)
                 : renameStandardLink(key, text)));
 
-            linkRow.append(a, fav, edit);
-            if (isFavorites) linkRow.append(makePinControls(key, { kind: 'admin' }));
+            linkRow.append(a, fav, edit, makePinControls(key, { kind: 'admin' }));
             if (category === CUSTOM_GROUP) {
                 const remove = document.createElement('button');
                 remove.type = 'button';
