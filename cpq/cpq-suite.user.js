@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ QoL Suite
 // @namespace    http://tampermonkey.net
-// @version      1.19
+// @version      1.20
 // @description  All CPQ quality-of-life userscripts in one install (generated bundle - do not edit)
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -55,9 +55,9 @@
         });
     }
 
-    console.info('[tm-cpq-suite] v1.19 -', "general.user.js@1.7, admin-quick-links.user.js@2.0, bml-editor.user.js@1.4, log-viewer.user.js@1.1, diagnostic-logs-api.user.js@1.1");
+    console.info('[tm-cpq-suite] v1.20 -', "general.user.js@1.8, admin-quick-links.user.js@2.0, bml-editor.user.js@1.4, log-viewer.user.js@1.1, diagnostic-logs-api.user.js@1.1");
 
-/* ========== general.user.js (v1.7) ========== */
+/* ========== general.user.js (v1.8) ========== */
 if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*", "https://*.oraclegovcloud2.com/*", "https://*.bigmachines.com/ords/r/cx-cpq/administration/*", "https://*.bigmachines.com/*"])) {
 (function () {
     'use strict';
@@ -2354,12 +2354,16 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             return null;
         }
 
-        // Edit pages use p##-seledit-table / p##-edit-add-menu-item; the
-        // create-attribute page uses p##-table / p##-add-menu-item.
+        // Commerce edit pages use p##-seledit-table / p##-edit-add-menu-item;
+        // the create-attribute page uses p##-table / p##-add-menu-item. The
+        // configuration attribute drawer (APEX page 29 iframe) reuses the
+        // "Menu Definition" table with a plain #add-ssm-button and rows of
+        // {display_name, variable_name}; saved rows lock their variable name.
         const getMenuTable = () => pageDoc.querySelector(
             'oj-table[aria-label="Menu Definition"], oj-table[id$="seledit-table"]');
+        const getConfigAddButton = () => pageDoc.getElementById('add-ssm-button');
         const getAddEntryButton = () => pageDoc.querySelector(
-            'oj-button[id$="add-menu-item"] button');
+            'oj-button[id$="add-menu-item"] button') || getConfigAddButton();
 
         async function readMenuRows() {
             const table = getMenuTable();
@@ -2378,7 +2382,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             if (value === null || value === undefined || depth > 4) return '';
             if (typeof value === 'function') return unwrapCell(value(), depth + 1);
             if (typeof value === 'object') {
-                for (const key of ['value', 'displayedText', 'variableName', 'text', 'label']) {
+                for (const key of ['value', 'displayedText', 'display_name', 'variableName', 'variable_name', 'text', 'label']) {
                     if (key in value) return unwrapCell(value[key], depth + 1);
                 }
                 return '';
@@ -2390,11 +2394,16 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             if (rows.length) console.debug('[tm-menulist] row sample:', rows[0]);
             return rows.map(row => {
                 const data = typeof row === 'object' && row !== null && 'data' in row ? row.data : row;
-                const display = unwrapCell(data?.displayedText ?? data).trim();
-                const variable = unwrapCell(data?.variableName).trim();
+                const display = unwrapCell(data?.displayedText ?? data?.display_name ?? data).trim();
+                const variable = unwrapCell(data?.variableName ?? data?.variable_name).trim();
                 return variable && variable !== display ? `${display}|${variable}` : display;
             }).join('\n');
         }
+
+        const INVALID_VARIABLE_CHARS = /[[\]~|]/;
+        // Map to the nearest valid character where one exists; | is dropped
+        const INVALID_REPLACEMENTS = { '[': '(', ']': ')', '~': '-', '|': '' };
+        const stripInvalid = value => value.replace(/[[\]~|]/g, ch => INVALID_REPLACEMENTS[ch]).trim();
 
         function parseList(text) {
             return text.split(/\r?\n/)
@@ -2514,14 +2523,124 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             statusEl.textContent = `List replaced with ${entries.length} option${entries.length === 1 ? '' : 's'}.`;
         }
 
+        // Configuration menus: saved rows keep their variable name (input is
+        // disabled) and delete via the row's Actions menu. Replace therefore
+        // keeps rows whose variable is in the list (updating the display
+        // name, preserving the option's identity), deletes every other row,
+        // then adds the remaining entries as new rows.
+        function configRows(table) {
+            return [...table.querySelectorAll('tbody.oj-table-body tr')].map(tr => {
+                const inputs = [...tr.querySelectorAll('oj-input-text')];
+                if (inputs.length < 2) return null;
+                const variableInput = inputs[1].querySelector('input');
+                return {
+                    tr,
+                    inputs,
+                    display: inputs[0].querySelector('input')?.value ?? '',
+                    variable: (variableInput?.value ?? '').trim(),
+                    locked: !!variableInput?.disabled
+                };
+            }).filter(Boolean);
+        }
+
+        // JET menus react to the full pointer/mouse sequence, not bare click()
+        function press(element) {
+            const opts = { bubbles: true, cancelable: true, view: pageWindow };
+            element.dispatchEvent(new PointerEvent('pointerdown', opts));
+            element.dispatchEvent(new MouseEvent('mousedown', opts));
+            element.dispatchEvent(new PointerEvent('pointerup', opts));
+            element.dispatchEvent(new MouseEvent('mouseup', opts));
+            element.dispatchEvent(new MouseEvent('click', opts));
+        }
+
+        const isVisible = element => !!element && element.getClientRects().length > 0;
+
+        // Row Actions (⋯) → Delete; confirms a follow-up dialog if one appears
+        async function deleteConfigRow(table, row) {
+            const before = configRows(table).length;
+            const menuButton = row.tr.querySelector('oj-menu-button button');
+            if (!menuButton) throw new Error(`No Actions menu for "${row.display}".`);
+            press(menuButton);
+            const option = await waitUntil(() => [...pageDoc.querySelectorAll('oj-option[value="Delete"]')]
+                .find(isVisible));
+            if (!option) throw new Error(`Delete action did not appear for "${row.display}".`);
+            press(option.querySelector('a') || option);
+            const removed = await waitUntil(() => {
+                if (configRows(table).length < before) return true;
+                const confirmButton = [...pageDoc.querySelectorAll(
+                    'oj-dialog button, .ui-dialog button, .rw-Dialog button, [role="dialog"] button')]
+                    .find(button => isVisible(button) && /^(delete|yes|ok|confirm)$/i.test(button.textContent.trim()));
+                if (confirmButton) press(confirmButton);
+                return false;
+            }, 6000, 100);
+            if (!removed) throw new Error(`Could not delete "${row.display}".`);
+            await sleep(100);
+        }
+
+        async function replaceConfigOptions(entries, statusEl) {
+            const table = getMenuTable();
+            const addButton = getConfigAddButton();
+            if (!table || !addButton) throw new Error('Menu definition editor not found on this page.');
+            if (pageDoc.getElementById('menu-items-search')?.value) {
+                throw new Error('Clear the "Search menu items" box first so every option is visible.');
+            }
+            const wanted = new Set(entries.map(entry => entry.variable));
+
+            // 1) Delete rows whose variable is not in the new list
+            let deleted = 0;
+            for (let doomed = configRows(table).filter(row => !wanted.has(row.variable)); doomed.length;
+                 doomed = configRows(table).filter(row => !wanted.has(row.variable))) {
+                statusEl.textContent = `Removing ${doomed[0].display || doomed[0].variable}… (${doomed.length} left)`;
+                await deleteConfigRow(table, doomed[0]);
+                deleted++;
+            }
+
+            // 2) Update kept rows' display names; 3) add the rest
+            const byVariable = new Map(configRows(table).map(row => [row.variable, row]));
+            let updated = 0, added = 0;
+            for (let index = 0; index < entries.length; index++) {
+                const entry = entries[index];
+                const existing = byVariable.get(entry.variable);
+                if (existing) {
+                    if (existing.display !== entry.display) {
+                        statusEl.textContent = `Updating ${index + 1} of ${entries.length}: ${entry.display}`;
+                        setJetInput(existing.inputs[0], entry.display);
+                        await sleep(60);
+                        updated++;
+                    }
+                    continue;
+                }
+                statusEl.textContent = `Adding ${index + 1} of ${entries.length}: ${entry.display}`;
+                const before = configRows(table).length;
+                addButton.click();
+                const appeared = await waitUntil(() => configRows(table).length > before);
+                if (!appeared) throw new Error(`Row did not appear for "${entry.display}".`);
+                // The new row is the one whose variable input is still editable
+                const fresh = configRows(table).filter(row => !row.locked && !row.variable).pop()
+                    || configRows(table).filter(row => !row.locked).pop();
+                if (!fresh) throw new Error(`New row not found for "${entry.display}".`);
+                setJetInput(fresh.inputs[0], entry.display);
+                // Let setVariableName's auto-fill settle before overriding it
+                await sleep(80);
+                setJetInput(fresh.inputs[1], entry.variable);
+                await sleep(60);
+                byVariable.set(entry.variable, fresh);
+                added++;
+            }
+            statusEl.textContent = `List replaced with ${entries.length} option${entries.length === 1 ? '' : 's'} `
+                + `(${added} added, ${updated} renamed, ${deleted} removed).`;
+        }
+
         function openImportPanel() {
+            const isConfig = !!getConfigAddButton();
             document.getElementById('tm-menulist-panel')?.remove();
             const panel = document.createElement('div');
             panel.id = 'tm-menulist-panel';
             panel.innerHTML = `
                 <strong>Import menu options</strong>
                 <div>One per line — <code>Display</code> or <code>Display|variableName</code></div>
-                <div><em>Replaces the current options (use Copy List first to keep a backup).</em></div>
+                <div><em>Replaces the current options (use Copy List first to keep a backup).${isConfig
+                    ? ' Options whose variable name is not in the list are deleted.' : ''}</em></div>
                 <textarea spellcheck="false" placeholder="Opt1\nOpt2\nOpt4|Option4"></textarea>
                 <div id="tm-menulist-status"></div>
                 <button type="button" class="tm-menulist-btn" data-action="import">Replace options</button>
@@ -2535,9 +2654,32 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
                     statusEl.textContent = 'Nothing to import.';
                     return;
                 }
+                // CPQ rejects [ ] ~ | in menu variable names (and, on config
+                // menus, display names too); offer to replace them
+                const fields = isConfig ? ['display', 'variable'] : ['variable'];
+                const changes = [];
+                entries.forEach(entry => fields.forEach(field => {
+                    if (INVALID_VARIABLE_CHARS.test(entry[field])) changes.push({ entry, field });
+                }));
+                if (changes.length) {
+                    const preview = changes.slice(0, 10).map(({ entry, field }) =>
+                        `  ${field}: ${entry[field]} → ${stripInvalid(entry[field]) || '(empty)'}`).join('\n');
+                    const more = changes.length > 10 ? `\n  …and ${changes.length - 10} more` : '';
+                    const what = isConfig ? 'display/variable name' : 'variable name';
+                    if (!confirm(`${changes.length} ${what}${changes.length === 1 ? '' : 's'} contain invalid characters, which will be replaced ([ → (, ] → ), ~ → -, | removed):\n\n${preview}${more}\n\nContinue?`)) {
+                        statusEl.textContent = 'Import cancelled.';
+                        return;
+                    }
+                    changes.forEach(({ entry, field }) => { entry[field] = stripInvalid(entry[field]); });
+                    const empty = changes.find(({ entry, field }) => !entry[field]);
+                    if (empty) {
+                        statusEl.textContent = `A ${empty.field} name has no valid characters left after cleanup — fix that line and retry.`;
+                        return;
+                    }
+                }
                 event.target.disabled = true;
                 try {
-                    await importOptions(entries, statusEl);
+                    await (isConfig ? replaceConfigOptions : importOptions)(entries, statusEl);
                 } catch (error) {
                     statusEl.textContent = `Import failed: ${error.message}`;
                 } finally {
@@ -2551,7 +2693,7 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
         function ensureMenuListButtons() {
             if (document.getElementById('tm-menulist-copy')) return;
             const addButton = getAddEntryButton();
-            const toolbar = addButton?.closest('oj-button')?.parentElement;
+            const toolbar = (addButton?.closest('oj-button') || addButton)?.parentElement;
             if (!toolbar || !getMenuTable()) return;
 
             const copyButton = document.createElement('button');
@@ -2579,7 +2721,9 @@ if (tmSuiteMatches(["https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/
             importButton.title = 'Add menu options from a pasted list';
             importButton.addEventListener('click', openImportPanel);
 
-            toolbar.prepend(copyButton, importButton);
+            // Commerce toolbar leads with the Add button; config ends with it
+            if (addButton === getConfigAddButton()) addButton.before(copyButton, importButton);
+            else toolbar.prepend(copyButton, importButton);
         }
 
         const observer = new MutationObserver(ensureMenuListButtons);
