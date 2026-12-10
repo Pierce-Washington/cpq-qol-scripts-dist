@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CPQ General Improvements
 // @namespace    http://tampermonkey.net
-// @version      1.8
+// @version      1.10
 // @description  General CPQ quality of life tweaks
 // @author       Sven Hansen (PW)
 // @match        https://*.oraclegovcloud2.com/ords/r/cx-cpq/administration/*
@@ -45,7 +45,7 @@
     }
 
     // APEX opens some editors (e.g. create-edit-attributes) in dialog iframes.
-    // Only the menu-definition tools and the View Function stash apply inside
+    // Only the menu-definition tools, report select-all and the View Function stash apply inside
     // frames; everything else (favicon, keep-alive, viewers) runs top-window
     // only. The stash MUST run in frames: the action editor dialog that hosts
     // the View Function buttons is itself an iframe, so a top-only listener
@@ -54,6 +54,8 @@
         if (tmFeatureEnabled('menu-list-tools')) setupMenuListTools();
         if (tmFeatureEnabled('bml-vscode')) installViewFunctionContextStash();
         if (tmFeatureEnabled('rule-bulk-add')) installRuleAccessQueueProcessor();
+        // Deployment Center (Recent Deployment History) is a drawer iframe
+        if (tmFeatureEnabled('report-select-all')) setupReportSelectAll();
         return;
     }
     if (tmFeatureEnabled('bml-vscode')) installViewFunctionContextStash();
@@ -71,6 +73,8 @@
             ['pipeline-viewer', 'Pipeline viewer in new tab'],
             ['row-open-links', 'Attribute/action ↗ open-in-tab links'],
             ['show-all-rows', 'List View Show All'],
+            ['report-select-all', 'Report Select column: select all'],
+            ['migration-changed-filter', 'Migration Center: show changed only toggle'],
             ['search-collapse', 'Global Search collapsible results'],
             ['menu-list-tools', 'Menu definition import/export'],
             ['bml-quick-edit', 'Config rule BML quick edit links'],
@@ -2180,10 +2184,173 @@
     })();
 
     /***************************
+     * Migration Center "changed only" filter — import-from-source shows the
+     * package as flattened trees (oj-table + oj-row-expander depth classes);
+     * each row has one diff icon (.oj-fa-cx-cpq-mig-res-diff-icon) that is
+     * oj-ux-ico-check when it matches the source. Parents already reflect
+     * their children's status, but ancestors of a changed row are kept
+     * regardless. Purely visual: hidden rows keep any selection they had.
+     ***************************/
+    if (tmFeatureEnabled('migration-changed-filter')) (function setupMigrationChangedFilter() {
+        const STORE_KEY = 'tmMigrationChangedOnly';
+        let changedOnly = localStorage.getItem(STORE_KEY) === '1';
+
+        GM_addStyle(`
+            tr.tm-mig-hidden { display: none !important; }
+            .tm-mig-filter {
+                margin: 4px 0 6px;
+                padding: 3px 10px;
+                font-size: 12px;
+                font-weight: 600;
+                color: #8b95d6;
+                background: transparent;
+                border: 1px solid #8b95d6;
+                border-radius: 4px;
+                cursor: pointer;
+            }
+            .tm-mig-filter:hover { color: #5b68c0; border-color: #5b68c0; }
+            .tm-mig-filter.tm-on { color: #fff; background: #5b68c0; border-color: #5b68c0; }
+        `);
+
+        const tables = () => [...document.querySelectorAll('oj-table[id^="cx-cpq-mig-"]')];
+
+        function rowDepth(row) {
+            const match = row.querySelector('[class*="oj-rowexpander-depth-"]')?.className
+                .match(/oj-rowexpander-depth-(\d+)/);
+            return match ? Number(match[1]) : 0;
+        }
+
+        function applyFilter(table) {
+            const rows = [...table.querySelectorAll('tbody.oj-table-body > tr.oj-table-body-row')];
+            if (!changedOnly) {
+                rows.forEach(row => row.classList.remove('tm-mig-hidden'));
+                return;
+            }
+            const keep = new Set();
+            const ancestors = []; // stack of rows at shallower depths
+            rows.forEach(row => {
+                const depth = rowDepth(row);
+                while (ancestors.length && rowDepth(ancestors[ancestors.length - 1]) >= depth) ancestors.pop();
+                const icon = row.querySelector('.oj-fa-cx-cpq-mig-res-diff-icon');
+                // No icon (unknown) or anything other than check counts as changed
+                if (!icon || !icon.classList.contains('oj-ux-ico-check')) {
+                    keep.add(row);
+                    ancestors.forEach(ancestor => keep.add(ancestor));
+                }
+                ancestors.push(row);
+            });
+            rows.forEach(row => row.classList.toggle('tm-mig-hidden', !keep.has(row)));
+        }
+
+        function syncButtons() {
+            document.querySelectorAll('.tm-mig-filter').forEach(button => {
+                button.classList.toggle('tm-on', changedOnly);
+                button.textContent = changedOnly ? '◐ Changed only' : '○ Show all';
+                button.title = changedOnly
+                    ? 'Showing only rows that differ from the source (click to show all)'
+                    : 'Click to hide rows that match the source (✓)';
+            });
+        }
+
+        function ensureMigrationFilter() {
+            tables().forEach(table => {
+                if (!table.previousElementSibling?.classList.contains('tm-mig-filter')) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'tm-mig-filter';
+                    button.addEventListener('click', () => {
+                        changedOnly = !changedOnly;
+                        localStorage.setItem(STORE_KEY, changedOnly ? '1' : '0');
+                        syncButtons();
+                        tables().forEach(applyFilter);
+                    });
+                    table.before(button);
+                    syncButtons();
+                }
+                applyFilter(table);
+            });
+        }
+
+        // Rows render lazily (expand, scroll); re-filter once per frame
+        let pending = false;
+        const observer = new MutationObserver(() => {
+            if (pending) return;
+            pending = true;
+            requestAnimationFrame(() => { pending = false; ensureMigrationFilter(); });
+        });
+        const start = () => {
+            observer.observe(document.body, { childList: true, subtree: true });
+            ensureMigrationFilter();
+        };
+        if (document.body) start();
+        else document.addEventListener('DOMContentLoaded', start, { once: true });
+    })();
+
+    /***************************
+     * Report select-all — APEX reports with a "Select" column of
+     * span.u-selector[role=checkbox] cells (e.g. Recent Deployment History in
+     * the config flows drawer) have no header checkbox. Add one to th#CHECKED
+     * that clicks each displayed row selector, so the page's own handlers
+     * update state (and enable buttons like Delete History).
+     ***************************/
+    if (tmFeatureEnabled('report-select-all')) setupReportSelectAll();
+    function setupReportSelectAll() {
+        GM_addStyle(`
+            .tm-select-all {
+                margin-right: 6px;
+                padding: 0 6px;
+                font-size: 11px;
+                font-weight: 600;
+                color: #8b95d6;
+                background: transparent;
+                border: 1px solid #8b95d6;
+                border-radius: 4px;
+                cursor: pointer;
+                vertical-align: middle;
+            }
+            .tm-select-all:hover { color: #5b68c0; border-color: #5b68c0; }
+        `);
+
+        const selectors = table => [...table.querySelectorAll(
+            'td[headers="CHECKED"] [role="checkbox"].u-selector')];
+
+        function ensureSelectAll() {
+            document.querySelectorAll('th.rw-Report-colHead[id="CHECKED"]').forEach(th => {
+                if (th.querySelector('.tm-select-all')) return;
+                const table = th.closest('table');
+                if (!table || !selectors(table).length) return;
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'tm-select-all';
+                button.textContent = 'All';
+                button.title = 'Select all displayed rows (click again to clear)';
+                button.addEventListener('click', event => {
+                    event.stopPropagation();
+                    event.preventDefault();
+                    const boxes = selectors(table);
+                    const target = !boxes.every(box => box.getAttribute('aria-checked') === 'true');
+                    boxes.filter(box => (box.getAttribute('aria-checked') === 'true') !== target)
+                        .forEach(box => box.click());
+                });
+                th.prepend(button);
+            });
+        }
+
+        const observer = new MutationObserver(ensureSelectAll);
+        const start = () => {
+            observer.observe(document.body, { childList: true, subtree: true });
+            ensureSelectAll();
+        };
+        if (document.body) start();
+        else document.addEventListener('DOMContentLoaded', start, { once: true });
+    }
+
+    /***************************
      * Variable-name copy — on attribute list reports (commerce
      * quote-detail-transaction(-line) and config-detail-attributes alike), the
      * "Variable Name" column renders as td[headers=VARIABLE_NAME]. Add a small
-     * always-visible copy button (dimmed until hover) to each cell.
+     * always-visible copy button (dimmed until hover) to each cell, plus a
+     * copy-all button on the column header (displayed rows only, one per line).
      ***************************/
     if (tmFeatureEnabled('attr-copy')) (function setupVarNameCopy() {
         GM_addStyle(`
@@ -2203,15 +2370,25 @@
             .tm-varcopy:hover { color: #5b68c0; }
         `);
 
-        function makeCopyButton(varName) {
+        // Cell text minus our own chip (which prepends '⎘'/'✓')
+        function cellVarName(cell) {
+            const tagged = cell.querySelector('.variable-column')?.title;
+            if (tagged) return tagged.trim();
+            return [...cell.childNodes]
+                .filter(node => !(node.classList && node.classList.contains('tm-varcopy')))
+                .map(node => node.textContent).join('').trim();
+        }
+
+        function makeCopyButton(varName, title = `Copy ${varName}`) {
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'tm-varcopy';
             button.textContent = '⎘';
-            button.title = `Copy ${varName}`;
+            button.title = title;
             button.addEventListener('click', event => {
                 event.stopPropagation();
-                GM_setClipboard(varName);
+                event.preventDefault();
+                GM_setClipboard(typeof varName === 'function' ? varName() : varName);
                 button.textContent = '✓';
                 setTimeout(() => { button.textContent = '⎘'; }, 1200);
             });
@@ -2221,12 +2398,20 @@
         function ensureCopyButtons() {
             document.querySelectorAll('td.rw-Report-cell[headers*="VARIABLE_NAME"]').forEach(cell => {
                 if (cell.querySelector('.tm-varcopy')) return;
-                const varName = (cell.querySelector('.variable-column')?.title ||
-                    cell.textContent).trim();
+                const varName = cellVarName(cell);
                 if (!varName) return;
                 // Lead the cell with the button: the cell clips overflow, so a
                 // trailing button would be the first thing cut off.
                 cell.prepend(makeCopyButton(varName));
+            });
+            // Column header: copy every displayed variable name in that report
+            document.querySelectorAll('th.rw-Report-colHead[id="VARIABLE_NAME"]').forEach(th => {
+                if (th.querySelector('.tm-varcopy')) return;
+                const table = th.closest('table');
+                th.prepend(makeCopyButton(() => [...table.querySelectorAll(
+                    'td.rw-Report-cell[headers*="VARIABLE_NAME"]')]
+                    .map(cellVarName).filter(Boolean).join('\n'),
+                    'Copy all displayed variable names (one per line)'));
             });
             // On-screen array set columns: th[data-field=<col>_<arrayVar>]
             // (skip pseudo columns like __select, which start with underscores)
